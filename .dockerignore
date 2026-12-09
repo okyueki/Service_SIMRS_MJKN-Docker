@@ -1,0 +1,43 @@
+# Version control & editor
+.git/
+.gitignore
+.vscode/
+.idea/
+
+# Secrets & active credentials (mount via volume or env at runtime)
+config.json
+.env
+.env.*
+*.pem
+*.key
+
+# Build / desktop legacy outputs
+build/
+dist/
+*.exe
+*.spec
+
+# Docker files
+Dockerfile*
+compose.yaml
+docker-compose*.yml
+docker-compose*.yaml
+.dockerignore
+
+# Python caches & virtualenvs
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Tests, reference & docs
+tests/
+refrensi/
+KatalogWSBPJSKesehatanTrustMark.html
+.pytest_cache/
+.coverage
+htmlcov/
+*.md
+docs/

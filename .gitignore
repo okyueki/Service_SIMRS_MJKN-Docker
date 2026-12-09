@@ -179,3 +179,20 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# Project secrets & runtime configuration (NEVER commit)
+config.json
+config.local.json
+*.local.json
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Desktop binaries & third-party catalog reference dumps
+*.exe
+KatalogWSBPJSKesehatanTrustMark.html
+/tests

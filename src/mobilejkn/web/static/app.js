@@ -1,0 +1,947 @@
+(() => {
+  "use strict";
+
+  const state = {
+    logs: [],
+    lastLogSeq: 0,
+    paused: false,
+    isSyncing: false,
+    activeTab: "checkin",
+    queues: { checkin: [], cancel: [], onsite: [] },
+    selectedRow: null,
+    inspectedNoRawat: "",
+    manualPlan: null,
+    bpjsTasks: [],
+  };
+
+  const esc = (v) =>
+    String(v ?? "").replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    }[ch]));
+
+  const todayIso = () => {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  };
+
+  const fmtCountdown = (sec) => {
+    if (!sec || sec <= 0) return "00:00";
+    const s = Number(sec);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const p = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${p(h)}:${p(m)}:${p(r)}` : `${p(m)}:${p(r)}`;
+  };
+
+  const normLevel = (lvl) => {
+    const k = String(lvl || "info").toLowerCase();
+    if (k === "warning" || k === "warn") return "WARN";
+    if (k === "success") return "SUCCESS";
+    if (k === "error") return "ERROR";
+    return "INFO";
+  };
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  // Navigation
+  function bindTabButtons(selector, onSelect) {
+    document.querySelectorAll(selector).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(selector).forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        onSelect(btn);
+      });
+    });
+  }
+
+  bindTabButtons(".nav-btn", (btn) => {
+    document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
+    const key = btn.dataset.page;
+    document.getElementById(`page-${key}`).classList.add("active");
+    document.getElementById("page-title").textContent = btn.textContent;
+    if (key === "data" && !state.queuesLoadedOnce) {
+      loadQueues();
+    }
+    if (key === "diagnostics") {
+      loadPublicConfig();
+    }
+  });
+
+  // Monitor controls
+  const monTgl1 = document.getElementById("mon-tgl1");
+  const monTgl2 = document.getElementById("mon-tgl2");
+  const dataTgl1 = document.getElementById("data-tgl1");
+  const dataTgl2 = document.getElementById("data-tgl2");
+  const t0 = todayIso();
+  monTgl1.value = t0;
+  monTgl2.value = t0;
+  dataTgl1.value = t0;
+  dataTgl2.value = t0;
+
+  async function pushDateRange() {
+    if (!monTgl1.value || !monTgl2.value) return;
+    await api("/api/sync/date-range", {
+      method: "POST",
+      body: JSON.stringify({ tanggal1: monTgl1.value, tanggal2: monTgl2.value }),
+    }).catch(() => {});
+  }
+
+  monTgl1.addEventListener("change", pushDateRange);
+  monTgl2.addEventListener("change", pushDateRange);
+  document.getElementById("mon-today-btn").addEventListener("click", () => {
+    const d = todayIso();
+    monTgl1.value = d;
+    monTgl2.value = d;
+    pushDateRange();
+  });
+
+  document.getElementById("mon-run-btn").addEventListener("click", async () => {
+    await api("/api/sync/trigger", { method: "POST" }).catch((e) => alert(e.message));
+  });
+
+  document.getElementById("mon-pause-btn").addEventListener("click", async () => {
+    await api("/api/sync/pause", {
+      method: "POST",
+      body: JSON.stringify({ paused: !state.paused }),
+    }).catch((e) => alert(e.message));
+  });
+
+  // Logs & filters
+  const levelSelect = document.getElementById("log-level-filter");
+  const errorsOnlyBtn = document.getElementById("log-errors-only-btn");
+  const logSearch = document.getElementById("log-search-input");
+  const logViewer = document.getElementById("log-viewer");
+  const logCountLabel = document.getElementById("log-count-label");
+  const autoScrollChk = document.getElementById("log-autoscroll");
+
+  function formatLogLine(entry) {
+    const ts = String(entry.timestamp || "").replace("T", " ");
+    return `[${ts}] [${normLevel(entry.level)}] ${entry.message}`;
+  }
+
+  function matchesLog(entry) {
+    const target = levelSelect.value;
+    if (target !== "ALL" && normLevel(entry.level) !== target) return false;
+    const q = logSearch.value.trim().toLowerCase();
+    if (q && !formatLogLine(entry).toLowerCase().includes(q)) return false;
+    return true;
+  }
+
+  function renderLogs() {
+    const frag = document.createDocumentFragment();
+    let shown = 0;
+    for (const entry of state.logs) {
+      if (!matchesLog(entry)) continue;
+      shown++;
+      const div = document.createElement("div");
+      const lvl = normLevel(entry.level).toLowerCase();
+      div.className = `log-line ${lvl}`;
+      div.textContent = formatLogLine(entry);
+      frag.appendChild(div);
+    }
+    logViewer.replaceChildren(frag);
+    logCountLabel.textContent =
+      shown === state.logs.length
+        ? `${state.logs.length} log`
+        : `${shown} dari ${state.logs.length} log`;
+    if (autoScrollChk.checked) {
+      logViewer.scrollTop = logViewer.scrollHeight;
+    }
+  }
+
+  levelSelect.addEventListener("change", () => {
+    errorsOnlyBtn.classList.toggle("active", levelSelect.value === "ERROR");
+    renderLogs();
+  });
+  errorsOnlyBtn.addEventListener("click", () => {
+    levelSelect.value = levelSelect.value === "ERROR" ? "ALL" : "ERROR";
+    errorsOnlyBtn.classList.toggle("active", levelSelect.value === "ERROR");
+    renderLogs();
+  });
+  logSearch.addEventListener("input", renderLogs);
+
+  document.querySelectorAll(".metric-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      levelSelect.value = card.dataset.level || "ALL";
+      errorsOnlyBtn.classList.toggle("active", levelSelect.value === "ERROR");
+      renderLogs();
+    });
+  });
+
+  document.getElementById("log-clear-btn").addEventListener("click", async () => {
+    await api("/api/logs", { method: "DELETE" });
+    state.logs = [];
+    renderLogs();
+  });
+
+  document.getElementById("log-export-btn").addEventListener("click", () => {
+    const lines = state.logs.filter(matchesLog).map(formatLogLine).join("\n");
+    const blob = new Blob([lines ? lines + "\n" : ""], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `mobilejkn-log-${todayIso()}.txt`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  function applySnapshot(snap) {
+    if (!snap) return;
+    state.paused = Boolean(snap.paused);
+    state.isSyncing = Boolean(snap.is_syncing);
+
+    const envPill = document.getElementById("pill-env");
+    envPill.textContent = snap.environment || "DEV";
+    envPill.className = `pill ${snap.environment === "PROD" ? "pill-ok" : "pill-warn"}`;
+
+    const dbPill = document.getElementById("pill-db");
+    if (snap.db_connected === true) {
+      dbPill.textContent = "DB: Terhubung";
+      dbPill.className = "pill pill-ok";
+    } else if (snap.db_connected === false) {
+      dbPill.textContent = "DB: Terputus";
+      dbPill.className = "pill pill-err";
+    } else {
+      dbPill.textContent = "DB: Belum Dicek";
+      dbPill.className = "pill pill-neutral";
+    }
+    dbPill.title = snap.db_message || "";
+
+    document.getElementById("pill-worker").textContent = `Worker: ${snap.status}`;
+    document.getElementById("pill-countdown").textContent =
+      `Siklus Berikutnya: ${fmtCountdown(snap.countdown_seconds)}`;
+
+    document.getElementById("mon-run-btn").disabled = state.isSyncing;
+    document.getElementById("mon-pause-btn").textContent = state.paused ? "Resume" : "Pause";
+
+    if (snap.tanggal1 && document.activeElement !== monTgl1) monTgl1.value = snap.tanggal1;
+    if (snap.tanggal2 && document.activeElement !== monTgl2) monTgl2.value = snap.tanggal2;
+
+    const sum = snap.last_summary;
+    const banner = document.getElementById("cycle-banner");
+    const failedCard = document.getElementById("card-failed");
+    if (sum) {
+      document.getElementById("metric-processed").textContent = sum.total_processed;
+      document.getElementById("metric-succeeded").textContent = sum.succeeded;
+      document.getElementById("metric-failed").textContent = sum.failed;
+      document.getElementById("metric-cancelled").textContent = sum.cancelled;
+      failedCard.classList.toggle("has-error", sum.failed > 0);
+      const ts = (snap.last_cycle_at || "").split("T")[1] || "";
+      if (sum.failed > 0) {
+        banner.className = "card banner error";
+        banner.textContent = `Siklus terakhir ${ts} — Ditemukan ${sum.failed} kendala (${sum.succeeded} sukses, ${sum.total_processed} diperiksa). Klik kartu 'Gagal' untuk filter error.`;
+      } else if (sum.total_processed === 0) {
+        banner.className = "card banner ok";
+        banner.textContent = `Siklus terakhir ${ts} — Tidak ada antrean baru yang perlu dikirim.`;
+      } else {
+        banner.className = "card banner ok";
+        banner.textContent = `Siklus terakhir ${ts} — Semua proses lancar (${sum.total_processed} diperiksa, ${sum.succeeded} sukses, ${sum.cancelled} batal).`;
+      }
+    }
+  }
+
+  function startSSE() {
+    const es = new EventSource("/api/events");
+    const handlePayload = (ev) => {
+      try {
+        const payload = JSON.parse(ev.data);
+        if (payload.snapshot) applySnapshot(payload.snapshot);
+        if (Array.isArray(payload.logs) && payload.logs.length > 0) {
+          for (const item of payload.logs) {
+            if (item.seq > state.lastLogSeq) {
+              state.logs.push(item);
+              state.lastLogSeq = item.seq;
+            }
+          }
+          if (state.logs.length > 2000) {
+            state.logs = state.logs.slice(-2000);
+          }
+          renderLogs();
+        }
+      } catch (_err) {}
+    };
+    es.addEventListener("snapshot", handlePayload);
+    es.addEventListener("update", handlePayload);
+  }
+
+  // Data Antrean
+  const COLUMNS = {
+    checkin: [
+      ["nobooking", "No. Booking"], ["no_rawat", "No. Rawat"], ["no_rkm_medis", "No. RM"],
+      ["nm_pasien", "Nama Pasien"], ["tanggalperiksa", "Tgl Periksa"], ["nm_poli", "Poliklinik"],
+      ["nm_dokter", "Dokter"], ["status", "Status"], ["stts", "Status RS"],
+      ["jejak_layanan", "Jejak Layanan"], ["kroscek_status", "Kroscek"], ["validasi", "Validasi"],
+      ["task_1", "T1"], ["task_2", "T2"], ["task_3", "T3"], ["task_4", "T4"],
+      ["task_5", "T5"], ["task_6", "T6"], ["task_7", "T7"], ["task_99", "T99"],
+      ["sync_note", "Catatan Sync"],
+    ],
+    cancel: [
+      ["nobooking", "No. Booking"], ["no_rawat_batal", "No. Rawat Batal"], ["nomorreferensi", "No. Referensi"],
+      ["tanggalbatal", "Tgl Batal"], ["keterangan", "Keterangan"], ["statuskirim", "Status Kirim"],
+    ],
+    onsite: [
+      ["no_reg", "No. Reg"], ["no_rawat", "No. Rawat"], ["tgl_registrasi", "Tgl Reg"],
+      ["jam_reg", "Jam Reg"], ["no_rkm_medis", "No. RM"], ["nm_pasien", "Nama Pasien"],
+      ["nm_poli", "Poliklinik"], ["nm_dokter", "Dokter"], ["stts_daftar", "Status Daftar"],
+      ["kd_pj", "Cara Bayar"], ["stts", "Status RS"], ["jejak_layanan", "Jejak Layanan"],
+      ["kroscek_status", "Kroscek"],
+      ["task_1", "T1"], ["task_2", "T2"], ["task_3", "T3"], ["task_4", "T4"],
+      ["task_5", "T5"], ["task_6", "T6"], ["task_7", "T7"], ["task_99", "T99"],
+      ["sync_note", "Catatan Sync"],
+    ],
+  };
+
+  function badgeClassFor(key, val) {
+    const v = String(val || "").trim();
+    if (key === "task_99") return v === "Sudah" ? "badge badge-err" : "badge badge-muted";
+    if (key.startsWith("task_")) return v === "Sudah" ? "badge badge-ok" : "badge badge-muted";
+    if (key === "stts" || key === "statuskirim") {
+      if (v === "Sudah") return "badge badge-ok";
+      if (v === "Belum") return "badge badge-warn";
+      if (v === "Batal") return "badge badge-err";
+    }
+    if (key === "status") {
+      if (v === "Checkin") return "badge badge-info";
+      if (v === "Batal") return "badge badge-err";
+    }
+    if (key === "kroscek_status") {
+      if (v === "Terlayani (Lengkap)") return "badge badge-ok";
+      if (v === "Terlayani (Farmasi Belum)") return "badge badge-info";
+      if (v === "Terlayani (Task Macet)" || v === "Batal RS (Belum T99)") return "badge badge-err";
+      if (v === "Belum Dilayani (Potensi Batal)" || v.includes("Tanpa Jejak")) return "badge badge-warn";
+      return "badge badge-muted";
+    }
+    return "";
+  }
+
+  function filterQueueRows(rows, tab) {
+    const q = document.getElementById("data-search-input").value.trim().toLowerCase();
+    const poli = document.getElementById("data-poli-filter").value;
+    const dokter = document.getElementById("data-dokter-filter").value;
+    const st = document.getElementById("data-status-filter").value;
+    return rows.filter((r) => {
+      if (q) {
+        const hay = Object.values(r).filter((v) => v != null).join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (tab !== "cancel") {
+        if (poli && String(r.nm_poli || "").trim() !== poli) return false;
+        if (dokter && String(r.nm_dokter || "").trim() !== dokter) return false;
+      }
+      if (st === "ALL") return true;
+      if (tab === "cancel") {
+        return st === "BATAL" ? String(r.statuskirim || "").trim() === "Belum" : true;
+      }
+      if (st === "INCOMPLETE") return ["1","2","3","4","5"].some((t) => r[`task_${t}`] !== "Sudah") && r.task_99 !== "Sudah";
+      if (st === "POLI_DONE") return r.task_5 === "Sudah";
+      if (st === "FARMASI") return r.task_6 === "Sudah" || r.task_7 === "Sudah";
+      if (st === "BATAL") return r.task_99 === "Sudah" || String(r.status || "").trim() === "Batal";
+      return r.kroscek_status === st;
+    });
+  }
+
+  function fillSelect(sel, items, allLabel) {
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">${esc(allLabel)}</option>` + items.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+    if (items.includes(prev)) sel.value = prev;
+  }
+
+  function populateDropdowns() {
+    const all = [...state.queues.checkin, ...state.queues.onsite];
+    const polis = [...new Set(all.map((r) => String(r.nm_poli || "").trim()).filter(Boolean))].sort();
+    fillSelect(document.getElementById("data-poli-filter"), polis, "Semua Poli");
+    refreshDokterOptions();
+  }
+
+  function refreshDokterOptions() {
+    const poli = document.getElementById("data-poli-filter").value;
+    const all = [...state.queues.checkin, ...state.queues.onsite];
+    const doks = [
+      ...new Set(
+        all
+          .filter((r) => !poli || String(r.nm_poli || "").trim() === poli)
+          .map((r) => String(r.nm_dokter || "").trim())
+          .filter(Boolean)
+      ),
+    ].sort();
+    fillSelect(document.getElementById("data-dokter-filter"), doks, "Semua Dokter");
+  }
+
+  function renderQueueTable() {
+    const cols = COLUMNS[state.activeTab];
+    const thead = document.getElementById("queue-thead");
+    const tbody = document.getElementById("queue-tbody");
+
+    const fCheckin = filterQueueRows(state.queues.checkin, "checkin");
+    const fCancel = filterQueueRows(state.queues.cancel, "cancel");
+    const fOnsite = filterQueueRows(state.queues.onsite, "onsite");
+
+    const setTabLabel = (id, name, vis, tot) => {
+      document.getElementById(id).textContent =
+        tot === 0 ? `${name} (0)` : vis !== tot ? `${name} (${vis}/${tot})` : `${name} (${tot})`;
+    };
+    setTabLabel("tab-btn-checkin", "Mobile JKN Check-in", fCheckin.length, state.queues.checkin.length);
+    setTabLabel("tab-btn-cancel", "Antrean Batal", fCancel.length, state.queues.cancel.length);
+    setTabLabel("tab-btn-onsite", "Onsite / Non-JKN", fOnsite.length, state.queues.onsite.length);
+
+    thead.innerHTML = `<tr>${cols.map(([, label]) => `<th>${esc(label)}</th>`).join("")}</tr>`;
+    const activeRows = state.activeTab === "checkin" ? fCheckin : state.activeTab === "cancel" ? fCancel : fOnsite;
+
+    const frag = document.createDocumentFragment();
+    for (const row of activeRows) {
+      const tr = document.createElement("tr");
+      const nr = String(row.no_rawat || row.no_rawat_batal || "").trim();
+      if (state.selectedRow && (state.selectedRow.no_rawat || state.selectedRow.no_rawat_batal) === nr && nr) {
+        tr.classList.add("selected");
+      }
+      for (const [key] of cols) {
+        const td = document.createElement("td");
+        const val = row[key] ?? "";
+        const cls = badgeClassFor(key, val);
+        if (cls) {
+          const span = document.createElement("span");
+          span.className = cls;
+          span.textContent = String(val);
+          td.appendChild(span);
+        } else {
+          td.textContent = String(val);
+        }
+        tr.appendChild(td);
+      }
+      tr.addEventListener("click", () => {
+        tbody.querySelectorAll("tr").forEach((el) => el.classList.remove("selected"));
+        tr.classList.add("selected");
+        state.selectedRow = row;
+      });
+      tr.addEventListener("dblclick", () => {
+        state.selectedRow = row;
+        inspectSelectedRow();
+      });
+      frag.appendChild(tr);
+    }
+    tbody.replaceChildren(frag);
+  }
+
+  async function loadQueues() {
+    const btn = document.getElementById("data-load-btn");
+    const status = document.getElementById("data-status-label");
+    btn.disabled = true;
+    status.className = "hint";
+    status.textContent = "Memuat data dari database...";
+    try {
+      const data = await api(
+        `/api/queues?tanggal1=${encodeURIComponent(dataTgl1.value)}&tanggal2=${encodeURIComponent(dataTgl2.value)}`
+      );
+      state.queues = { checkin: data.checkin, cancel: data.cancel, onsite: data.onsite };
+      state.queuesLoadedOnce = true;
+      populateDropdowns();
+      renderQueueTable();
+      status.className = "hint ok";
+      status.textContent = `Data dimuat: ${data.counts.checkin} Check-in, ${data.counts.cancel} Batal, ${data.counts.onsite} Onsite`;
+    } catch (err) {
+      status.className = "hint error";
+      status.textContent = `Gagal memuat data: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function inspectSelectedRow() {
+    const status = document.getElementById("data-status-label");
+    const row = state.selectedRow;
+    const nr = String(row?.no_rawat || row?.no_rawat_batal || "").trim();
+    if (!nr) {
+      status.className = "hint error";
+      status.textContent = "Pilih baris pasien yang memiliki No. Rawat terlebih dahulu.";
+      return;
+    }
+    await inspectNoRawat(nr);
+  }
+
+  async function inspectNoRawat(noRawat) {
+    const status = document.getElementById("data-status-label");
+    status.className = "hint";
+    status.textContent = `Mendeteksi layanan untuk ${noRawat}...`;
+    try {
+      const rep = await api(`/api/timeline?no_rawat=${encodeURIComponent(noRawat)}`);
+      state.inspectedNoRawat = rep.no_rawat;
+      const services = rep.detected_services.length ? rep.detected_services.join(" • ") : "Belum ada aktivitas klinis";
+      const sent = Object.keys(rep.sent_tasks).map((t) => `T${t}`).join(", ") || "-";
+      const recs = ["4", "5", "6", "7"].map((t) => {
+        const v = rep.recommended_times[t];
+        return `T${t}=${v ? v.slice(11, 19) : "-"}`;
+      }).join(" | ");
+      document.getElementById("inspector-summary").innerHTML =
+        `<b>No. Rawat:</b> ${esc(rep.no_rawat)} &nbsp;|&nbsp; <b>Layanan:</b> ${esc(services)} &nbsp;|&nbsp; <b>Task Terkirim:</b> ${esc(sent)}<br><b>Kandidat Task:</b> ${esc(recs)}`;
+
+      const tbody = document.getElementById("timeline-tbody");
+      tbody.innerHTML = rep.events.map((ev) =>
+        `<tr><td>${esc(ev.waktu)}</td><td>${esc(ev.layanan)}</td><td>${esc(ev.sumber)}</td><td>${esc(ev.detail)}</td><td>${esc(ev.task_hint)}</td></tr>`
+      ).join("");
+
+      const notes = [...rep.warnings];
+      if (rep.sync_note) notes.push(`Kendala Sync Terakhir: ${rep.sync_note}`);
+      const warnEl = document.getElementById("inspector-warnings");
+      if (notes.length) {
+        warnEl.textContent = "Catatan: " + notes.join(" | ");
+        warnEl.className = (rep.sync_note || notes.some((n) => n.includes("Anomali"))) ? "hint error" : "hint";
+      } else {
+        warnEl.textContent = "Catatan: Kronologi layanan normal, tidak ada anomali.";
+        warnEl.className = "hint ok";
+      }
+      document.getElementById("inspector-card").classList.remove("hidden");
+      status.className = "hint ok";
+      status.textContent = `Deteksi layanan selesai untuk ${rep.no_rawat} (${rep.events.length} jejak waktu).`;
+    } catch (err) {
+      status.className = "hint error";
+      status.textContent = `Gagal deteksi layanan: ${err.message}`;
+    }
+  }
+
+  document.getElementById("data-today-btn").addEventListener("click", () => {
+    const d = todayIso();
+    dataTgl1.value = d;
+    dataTgl2.value = d;
+  });
+  document.getElementById("data-load-btn").addEventListener("click", loadQueues);
+  document.getElementById("data-inspect-btn").addEventListener("click", inspectSelectedRow);
+  document.getElementById("btn-close-inspector").addEventListener("click", () => {
+    document.getElementById("inspector-card").classList.add("hidden");
+  });
+  document.getElementById("data-search-input").addEventListener("input", renderQueueTable);
+  document.getElementById("data-poli-filter").addEventListener("change", () => {
+    refreshDokterOptions();
+    renderQueueTable();
+  });
+  document.getElementById("data-dokter-filter").addEventListener("change", renderQueueTable);
+  document.getElementById("data-status-filter").addEventListener("change", renderQueueTable);
+  document.getElementById("data-reset-filter-btn").addEventListener("click", () => {
+    document.getElementById("data-search-input").value = "";
+    document.getElementById("data-poli-filter").value = "";
+    refreshDokterOptions();
+    document.getElementById("data-status-filter").value = "ALL";
+    renderQueueTable();
+  });
+  bindTabButtons(".tab-btn", (btn) => {
+    state.activeTab = btn.dataset.tab;
+    renderQueueTable();
+  });
+
+  // Manual Task Modal
+  const modal = document.getElementById("manual-modal");
+  const closeModal = () => modal.classList.add("hidden");
+  document.getElementById("manual-close-top").addEventListener("click", closeModal);
+  document.getElementById("manual-close-btn").addEventListener("click", closeModal);
+
+  const toInputDt = (isoStr) => (isoStr ? isoStr.slice(0, 19) : "");
+  const fromInputDt = (val) => (val && val.length === 16 ? `${val}:00` : val);
+
+  function renderManualTable() {
+    const plan = state.manualPlan;
+    if (!plan) return;
+    const bpjsMap = {};
+    for (const item of state.bpjsTasks) {
+      const tid = String(item.taskid || "").trim();
+      if (tid) bpjsMap[tid] = item.wakturs || item.waktu || "Sudah";
+    }
+    const tbody = document.getElementById("manual-tbody");
+    tbody.innerHTML = "";
+    const fallbackDt = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+
+    for (const step of plan.steps) {
+      const locked = Boolean(step.sent_local) || Boolean(bpjsMap[step.task_id]);
+      const tr = document.createElement("tr");
+      const dtVal = toInputDt(step.sent_local || step.suggested_time || fallbackDt);
+      const bpjsText = bpjsMap[step.task_id]
+        ? `Sudah (${bpjsMap[step.task_id]})`
+        : state.bpjsChecked ? "Belum" : "-";
+      const tidEsc = esc(step.task_id);
+      tr.innerHTML = `
+        <td><input type="checkbox" data-tid="${tidEsc}" ${locked ? "disabled" : step.selected_default ? "checked" : ""}></td>
+        <td><b>T${tidEsc}</b></td>
+        <td>${esc(step.label)}</td>
+        <td>${step.sent_local ? `Sudah (${esc(step.sent_local.slice(11, 19))})` : "Belum"}</td>
+        <td>${esc(bpjsText)}</td>
+        <td><input type="datetime-local" step="1" data-dt-tid="${tidEsc}" value="${esc(dtVal)}" ${locked || !step.selected_default ? "disabled" : ""}></td>
+        <td data-res-tid="${tidEsc}">-</td>
+      `;
+      const chk = tr.querySelector(`input[data-tid="${step.task_id}"]`);
+      const dtInput = tr.querySelector(`input[data-dt-tid="${step.task_id}"]`);
+      chk.addEventListener("change", () => {
+        dtInput.disabled = locked || !chk.checked;
+      });
+      tbody.appendChild(tr);
+    }
+    const localSent = new Set(plan.steps.filter((s) => s.sent_local).map((s) => s.task_id));
+    const hasMissingLocal = state.bpjsTasks.some((t) => {
+      const tid = String(t.taskid || "").trim();
+      return tid && !localSent.has(tid);
+    });
+    document.getElementById("manual-sync-local-btn").disabled = !hasMissingLocal;
+  }
+
+  async function openManualModal(autoCheckBpjs) {
+    if (!state.inspectedNoRawat) return;
+    state.bpjsTasks = [];
+    state.bpjsChecked = false;
+    document.getElementById("manual-title").textContent = `Kirim Manual & Cek BPJS — ${state.inspectedNoRawat}`;
+    document.getElementById("manual-action-status").textContent = "Memuat kandidat Task ID...";
+    document.getElementById("manual-action-status").className = "hint";
+    document.getElementById("manual-bpjs-status").textContent = "Belum cek ke server BPJS.";
+    modal.classList.remove("hidden");
+    try {
+      const plan = await api(`/api/manual/plan?no_rawat=${encodeURIComponent(state.inspectedNoRawat)}`);
+      state.manualPlan = plan;
+      const jenis = plan.is_checkin ? "Mobile JKN Check-in" : "Onsite / Non-JKN";
+      const addNote = plan.needs_add_antrean ? " | Perlu /antrean/add Non-JKN" : "";
+      document.getElementById("manual-info").innerHTML =
+        `<b>No. Rawat:</b> ${esc(plan.no_rawat)} &nbsp;|&nbsp; <b>Kode Booking:</b> ${esc(plan.kodebooking)} &nbsp;|&nbsp; <b>Pasien:</b> ${esc(plan.nm_pasien)} &nbsp;|&nbsp; <b>Status RS:</b> ${esc(plan.stts)} (${esc(jenis + addNote)})`;
+      const warn = document.getElementById("manual-warnings");
+      if (plan.warnings.length) {
+        warn.textContent = "Peringatan: " + plan.warnings.join(" | ");
+        warn.className = "hint error";
+      } else {
+        warn.textContent = "Kronologi siap diperiksa atau dikirim.";
+        warn.className = "hint ok";
+      }
+      renderManualTable();
+      document.getElementById("manual-action-status").textContent = "Siap. Periksa waktu lalu kirim atau cek ke server BPJS.";
+      document.getElementById("manual-action-status").className = "hint ok";
+      if (autoCheckBpjs) await runBpjsCheck(false);
+    } catch (err) {
+      document.getElementById("manual-action-status").textContent = `Gagal memuat plan: ${err.message}`;
+      document.getElementById("manual-action-status").className = "hint error";
+    }
+  }
+
+  async function runBpjsCheck(syncToLocal) {
+    if (!state.manualPlan) return;
+    const bpjsStatus = document.getElementById("manual-bpjs-status");
+    const actStatus = document.getElementById("manual-action-status");
+    bpjsStatus.textContent = syncToLocal ? "Menyinkronkan task BPJS ke lokal..." : "Mengecek task di server BPJS...";
+    try {
+      const res = await api("/api/manual/bpjs-tasks", {
+        method: "POST",
+        body: JSON.stringify({
+          no_rawat: state.manualPlan.no_rawat,
+          kodebooking: state.manualPlan.kodebooking,
+          sync_to_local: syncToLocal,
+        }),
+      });
+      if (!res.ok) {
+        bpjsStatus.textContent = `BPJS (${res.code}): ${res.message}`;
+        actStatus.textContent = `Cek task BPJS ditolak (${res.code}): ${res.message}`;
+        actStatus.className = "hint error";
+        return;
+      }
+      state.bpjsTasks = res.tasks || [];
+      state.bpjsChecked = true;
+      const tids = state.bpjsTasks.map((t) => `T${t.taskid}`).join(", ") || "kosong";
+      if (res.inserted > 0) {
+        bpjsStatus.textContent = `BPJS: ${tids} (${res.inserted} task disinkronkan ke lokal)`;
+        await openManualModal(false);
+        await inspectNoRawat(state.manualPlan.no_rawat);
+        if (state.queuesLoadedOnce) await loadQueues();
+        return;
+      }
+      bpjsStatus.textContent = `Server BPJS mencatat: ${tids}`;
+      actStatus.textContent = `Cek BPJS selesai (${state.bpjsTasks.length} task ditemukan).`;
+      actStatus.className = "hint ok";
+      renderManualTable();
+    } catch (err) {
+      bpjsStatus.textContent = "Gagal cek server BPJS";
+      actStatus.textContent = `Error: ${err.message}`;
+      actStatus.className = "hint error";
+    }
+  }
+
+  document.getElementById("btn-open-check-bpjs").addEventListener("click", () => openManualModal(true));
+  document.getElementById("btn-open-manual-send").addEventListener("click", () => openManualModal(false));
+  document.getElementById("manual-check-bpjs-btn").addEventListener("click", () => runBpjsCheck(false));
+  document.getElementById("manual-sync-local-btn").addEventListener("click", () => runBpjsCheck(true));
+
+  document.getElementById("manual-normalize-btn").addEventListener("click", () => {
+    if (!state.manualPlan) return;
+    let prevMs = null;
+    for (const step of state.manualPlan.steps) {
+      const tid = step.task_id;
+      if (step.sent_local) {
+        prevMs = Date.parse(step.sent_local);
+        continue;
+      }
+      const chk = document.querySelector(`input[data-tid="${tid}"]`);
+      const dtInput = document.querySelector(`input[data-dt-tid="${tid}"]`);
+      const raw = chk && chk.checked ? fromInputDt(dtInput.value) : step.suggested_time;
+      if (!raw) continue;
+      let curMs = Date.parse(raw);
+      if (Number.isNaN(curMs)) continue;
+      if (prevMs !== null && curMs <= prevMs) {
+        curMs = prevMs + 60000;
+        const d = new Date(curMs - new Date().getTimezoneOffset() * 60000);
+        if (dtInput) dtInput.value = d.toISOString().slice(0, 19);
+      }
+      prevMs = curMs;
+    }
+    const act = document.getElementById("manual-action-status");
+    act.textContent = "Urutan waktu Task ID dirapikan secara berurutan (+1 menit).";
+    act.className = "hint ok";
+  });
+
+  document.getElementById("manual-send-btn").addEventListener("click", async () => {
+    if (!state.manualPlan) return;
+    const tasks = [];
+    for (const step of state.manualPlan.steps) {
+      const chk = document.querySelector(`input[data-tid="${step.task_id}"]`);
+      const dtInput = document.querySelector(`input[data-dt-tid="${step.task_id}"]`);
+      if (chk && chk.checked && dtInput && dtInput.value) {
+        tasks.push({ task_id: step.task_id, waktu: fromInputDt(dtInput.value) });
+      }
+    }
+    const act = document.getElementById("manual-action-status");
+    if (!tasks.length) {
+      act.textContent = "Pilih minimal satu Task ID untuk dikirim.";
+      act.className = "hint error";
+      return;
+    }
+    act.textContent = "Mengirim Task ID terpilih ke BPJS...";
+    act.className = "hint";
+    try {
+      const res = await api("/api/manual/send", {
+        method: "POST",
+        body: JSON.stringify({ no_rawat: state.manualPlan.no_rawat, tasks }),
+      });
+      for (const item of res.results || []) {
+        const cell = document.querySelector(`td[data-res-tid="${item.task_id}"]`);
+        if (cell) {
+          cell.textContent = item.ok ? `Sukses (${item.code})` : `Gagal (${item.code}): ${item.message}`;
+        }
+      }
+      act.textContent = res.ok ? "Pengiriman manual selesai sukses." : "Sebagian langkah gagal, cek kolom Hasil Kirim.";
+      act.className = res.ok ? "hint ok" : "hint error";
+      await inspectNoRawat(state.manualPlan.no_rawat);
+      if (state.queuesLoadedOnce) await loadQueues();
+    } catch (err) {
+      act.textContent = `Gagal kirim: ${err.message}`;
+      act.className = "hint error";
+    }
+  });
+
+  // Diagnostics & Config
+  async function loadPublicConfig() {
+    try {
+      const cfg = await api("/api/config");
+      const fill = (id, entries) => {
+        document.getElementById(id).innerHTML = entries
+          .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+      };
+      fill("cfg-db-list", [
+        ["Host", cfg.database.host],
+        ["Port", cfg.database.port],
+        ["Database", cfg.database.database],
+        ["User", cfg.database.user],
+        ["Password", cfg.database.has_password ? "Tersedia (tersembunyi)" : "Kosong"],
+        ["Timeout", `${cfg.database.connect_timeout} detik`],
+      ]);
+      fill("cfg-bpjs-list", [
+        ["Environment", cfg.bpjs.environment],
+        ["Base URL", cfg.bpjs.base_url],
+        ["Cons ID", cfg.bpjs.has_cons_id ? "Tersedia" : "Kosong"],
+        ["Secret Key", cfg.bpjs.has_secret_key ? "Tersedia (tersembunyi)" : "Kosong"],
+        ["User Key", cfg.bpjs.has_user_key ? "Tersedia (tersembunyi)" : "Kosong"],
+        ["Verify SSL", cfg.bpjs.verify_ssl ? "Ya" : "Tidak"],
+        ["HTTP Timeout", `${cfg.bpjs.timeout_seconds} detik`],
+      ]);
+      fill("cfg-sync-list", [
+        ["Interval Sync", `${cfg.sync.interval_minutes} menit`],
+        ["Detik Trigger", `${cfg.sync.trigger_second}`],
+        ["Jam Reset Harian", cfg.sync.daily_reset_time],
+        ["Maks Baris Log", cfg.ui.max_log_lines],
+      ]);
+    } catch (_err) {}
+  }
+
+  async function runDiag(endpoint, label) {
+    const st = document.getElementById("diag-status-label");
+    const box = document.getElementById("diag-detail-box");
+    st.textContent = `Menguji ${label}...`;
+    st.className = "hint";
+    box.classList.add("hidden");
+    try {
+      const res = await api(endpoint);
+      st.textContent = `[${res.ok ? "OK" : "Gagal"}] ${res.message}`;
+      st.className = res.ok ? "hint ok" : "hint error";
+      if (res.detail) {
+        box.textContent = res.detail;
+        box.classList.remove("hidden");
+      }
+    } catch (err) {
+      st.textContent = `Error: ${err.message}`;
+      st.className = "hint error";
+    }
+  }
+
+  document.getElementById("diag-db-btn").addEventListener("click", () => runDiag("/api/diagnostics/db", "koneksi database"));
+  document.getElementById("diag-bpjs-btn").addEventListener("click", () => runDiag("/api/diagnostics/bpjs", "koneksi BPJS"));
+  document.getElementById("diag-mapping-btn").addEventListener("click", () => runDiag("/api/diagnostics/mapping", "mapping DB"));
+
+  // Server BPJS Panels (Dashboard, Pendaftaran, Jadwal HFIS)
+  const dashMode = document.getElementById("dash-mode");
+  const dashTgl = document.getElementById("dash-tgl");
+  const dashBulan = document.getElementById("dash-bulan");
+  const dashTahun = document.getElementById("dash-tahun");
+  const pendMode = document.getElementById("pend-mode");
+  const pendTgl = document.getElementById("pend-tgl");
+  const jadTgl = document.getElementById("jad-tgl");
+  const nowDt = new Date();
+  dashTgl.value = t0;
+  dashBulan.value = String(nowDt.getMonth() + 1);
+  dashTahun.value = String(nowDt.getFullYear());
+  pendTgl.value = t0;
+  jadTgl.value = t0;
+
+  bindTabButtons(".bpjs-tab-btn", (btn) => {
+    document.querySelectorAll(".bpjs-panel").forEach((p) => p.classList.add("hidden"));
+    document.getElementById(`bpjs-panel-${btn.dataset.bpjsTab}`).classList.remove("hidden");
+  });
+
+  dashMode.addEventListener("change", () => {
+    const isMonth = dashMode.value === "bulan";
+    dashTgl.classList.toggle("hidden", isMonth);
+    dashBulan.classList.toggle("hidden", !isMonth);
+    dashTahun.classList.toggle("hidden", !isMonth);
+  });
+  pendMode.addEventListener("change", () => {
+    pendTgl.disabled = pendMode.value === "aktif";
+  });
+
+  document.getElementById("dash-load-btn").addEventListener("click", async () => {
+    const st = document.getElementById("dash-status");
+    const tbody = document.getElementById("dash-tbody");
+    st.textContent = "Memuat dashboard BPJS...";
+    st.className = "hint";
+    try {
+      const waktu = document.getElementById("dash-waktu").value;
+      const qs = dashMode.value === "bulan"
+        ? `mode=bulan&bulan=${encodeURIComponent(dashBulan.value)}&tahun=${encodeURIComponent(dashTahun.value)}&waktu=${encodeURIComponent(waktu)}`
+        : `mode=tanggal&tanggal=${encodeURIComponent(dashTgl.value)}&waktu=${encodeURIComponent(waktu)}`;
+      const res = await api(`/api/bpjs/dashboard?${qs}`);
+      const items = res.items || [];
+      tbody.innerHTML = items.map((r) => {
+        const avgs = [1, 2, 3, 4, 5, 6].map((i) => r[`avg_waktu_task${i}`] ?? 0).join(" / ");
+        return `<tr>
+          <td>${esc(r.tanggal || "-")}</td><td>${esc(r.kodepoli || "-")}</td><td>${esc(r.namapoli || "-")}</td>
+          <td>${esc(r.jumlah_antrean ?? 0)}</td>
+          <td>${esc(r.waktu_task1 ?? 0)}</td><td>${esc(r.waktu_task2 ?? 0)}</td><td>${esc(r.waktu_task3 ?? 0)}</td>
+          <td>${esc(r.waktu_task4 ?? 0)}</td><td>${esc(r.waktu_task5 ?? 0)}</td><td>${esc(r.waktu_task6 ?? 0)}</td>
+          <td>${esc(avgs)}</td>
+        </tr>`;
+      }).join("");
+      st.textContent = res.ok ? `Dashboard dimuat (${items.length} poli).` : `BPJS (${res.code}): ${res.message}`;
+      st.className = res.ok ? "hint ok" : "hint error";
+    } catch (err) {
+      st.textContent = `Error: ${err.message}`;
+      st.className = "hint error";
+    }
+  });
+
+  let cachedPendItems = [];
+  function renderPendTable() {
+    const q = document.getElementById("pend-search").value.trim().toLowerCase();
+    const rows = q
+      ? cachedPendItems.filter((r) => Object.values(r).some((v) => v != null && String(v).toLowerCase().includes(q)))
+      : cachedPendItems;
+    const tbody = document.getElementById("pend-tbody");
+    tbody.innerHTML = rows.map((r) => {
+      const loc = String(r.local_status || "-");
+      const cls = loc.startsWith("Belum") ? "badge badge-err" : loc.startsWith("Batal") ? "badge badge-warn" : "badge badge-ok";
+      return `<tr>
+        <td>${esc(r.kodebooking || "-")}</td><td>${esc(r.tanggal || "-")}</td><td>${esc(r.kodepoli || "-")}</td>
+        <td>${esc(r.kodedokter ?? "-")}</td><td>${esc(r.noantrean || "-")}</td><td>${esc(r.norekammedis || "-")}</td>
+        <td>${esc(r.sumberdata || "-")}</td><td>${esc(r.status || "-")}</td>
+        <td><span class="${cls}">${esc(loc)}</span></td><td>${esc(r.local_no_rawat || "-")}</td>
+      </tr>`;
+    }).join("");
+  }
+  document.getElementById("pend-search").addEventListener("input", renderPendTable);
+
+  document.getElementById("pend-load-btn").addEventListener("click", async () => {
+    const st = document.getElementById("pend-status");
+    st.textContent = "Memuat pendaftaran BPJS...";
+    st.className = "hint";
+    try {
+      const qs = pendMode.value === "aktif"
+        ? "mode=aktif"
+        : `mode=tanggal&tanggal=${encodeURIComponent(pendTgl.value)}`;
+      const res = await api(`/api/bpjs/pendaftaran?${qs}`);
+      cachedPendItems = res.items || [];
+      renderPendTable();
+      const warn = res.warning ? ` (${res.warning})` : "";
+      st.textContent = res.ok
+        ? `Pendaftaran BPJS dimuat (${cachedPendItems.length} antrean)${warn}.`
+        : `BPJS (${res.code}): ${res.message}`;
+      st.className = res.ok ? "hint ok" : "hint error";
+    } catch (err) {
+      st.textContent = `Error: ${err.message}`;
+      st.className = "hint error";
+    }
+  });
+
+  document.getElementById("jad-load-btn").addEventListener("click", async () => {
+    const st = document.getElementById("jad-status");
+    const poli = document.getElementById("jad-poli").value.trim().toUpperCase();
+    if (!poli) {
+      st.textContent = "Masukkan Kode Poli BPJS terlebih dahulu (mis. ANA).";
+      st.className = "hint error";
+      return;
+    }
+    st.textContent = `Mengecek jadwal HFIS ${poli}...`;
+    st.className = "hint";
+    try {
+      const res = await api(`/api/bpjs/jadwal?kodepoli=${encodeURIComponent(poli)}&tanggal=${encodeURIComponent(jadTgl.value)}`);
+      const items = res.items || [];
+      document.getElementById("jad-tbody").innerHTML = items.map((r) => {
+        const m = String(r.khanza_match || "-");
+        const cls = m === "Cocok" ? "badge badge-ok" : m.startsWith("Jam") ? "badge badge-warn" : "badge badge-err";
+        return `<tr>
+          <td>${esc(r.kodedokter ?? "-")}</td><td>${esc(r.namadokter || "-")}</td>
+          <td>${esc(r.namahari || r.hari || "-")}</td><td>${esc(r.jadwal || "-")}</td>
+          <td>${esc(r.kapasitaspasien ?? "-")}</td><td>${r.libur ? "Ya" : "Tidak"}</td>
+          <td><span class="${cls}">${esc(m)}</span></td>
+        </tr>`;
+      }).join("");
+      document.getElementById("jad-khanza-tbody").innerHTML = (res.khanza_items || []).map((k) => `<tr>
+        <td>${esc(k.hari_kerja || "-")}</td><td>${esc(k.nm_dokter || "-")}</td>
+        <td>${esc(k.kd_dokter_bpjs || "-")}</td><td>${esc(k.nm_poli || "-")}</td>
+        <td>${esc(k.jam_mulai || "-")}</td><td>${esc(k.jam_selesai || "-")}</td>
+        <td>${esc(k.kuota ?? "-")}</td>
+      </tr>`).join("");
+      const warn = res.warning ? ` (${res.warning})` : "";
+      st.textContent = res.ok
+        ? `Jadwal HFIS ${poli} (${res.hari_kerja}): ${items.length} entri${warn}.`
+        : `BPJS (${res.code}): ${res.message}`;
+      st.className = res.ok ? "hint ok" : "hint error";
+    } catch (err) {
+      st.textContent = `Error: ${err.message}`;
+      st.className = "hint error";
+    }
+  });
+
+  // Boot
+  api("/api/status").then(applySnapshot).catch(() => {});
+  startSSE();
+})();

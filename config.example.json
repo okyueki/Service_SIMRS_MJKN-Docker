@@ -1,0 +1,26 @@
+{
+  "database": {
+    "host": "localhost",
+    "port": 3306,
+    "database": "database_nam",
+    "user": "user_name",
+    "password": "",
+    "connect_timeout": 10
+  },
+  "bpjs": {
+    "base_url": "https://apijkn-dev.bpjs-kesehatan.go.id/antreanrs_dev",
+    "cons_id": "",
+    "secret_key": "",
+    "user_key": "",
+    "timeout_seconds": 15,
+    "verify_ssl": false
+  },
+  "sync": {
+    "interval_minutes": 5,
+    "trigger_second": 1,
+    "daily_reset_time": "01:01:01"
+  },
+  "ui": {
+    "max_log_lines": 2000
+  }
+}

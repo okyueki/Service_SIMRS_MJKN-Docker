@@ -1,0 +1,21 @@
+services:
+  mobilejkn:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: khanza-mobilejkn-service:latest
+    container_name: khanza-mobilejkn
+    restart: unless-stopped
+    ports:
+      - "5105:5105"
+    environment:
+      TZ: "Asia/Jakarta"
+      MJKN_CONFIG_PATH: "/app/config.json"
+    volumes:
+      - ./config.json:/app/config.json:ro
+    networks:
+      - simrs_net
+
+networks:
+  simrs_net:
+    driver: bridge
