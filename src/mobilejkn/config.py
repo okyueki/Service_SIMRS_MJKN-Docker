@@ -49,6 +49,43 @@ class BpjsConfig:
     verify_ssl: bool = False
 
 
+_VALID_APLICARES_AVAILABILITY_MODES = frozenset({"khanza_service", "mixed"})
+
+
+@dataclass
+class AplicaresConfig:
+    """BPJS Aplicares (bed availability) credentials and sync settings."""
+
+    enabled: bool = False
+    base_url: str = "https://new-api.bpjs-kesehatan.go.id/aplicaresws"
+    kode_ppk: str = ""
+    cons_id: str = ""
+    secret_key: str = ""
+    user_key: str = ""
+    timeout_seconds: int = 15
+    verify_ssl: bool = False
+    sync_interval_minutes: int = 60
+    update_local_table: bool = True
+    availability_mode: str = "khanza_service"
+
+
+@dataclass
+class SatuSehatConfig:
+    """Kemenkes Satu Sehat (FHIR R4) credentials and isolated sync settings."""
+
+    enabled: bool = False
+    auth_url: str = "https://api-satusehat-stg.dto.kemkes.go.id/oauth2/v1"
+    fhir_url: str = "https://api-satusehat-stg.dto.kemkes.go.id/fhir-r4/v1"
+    organization_id: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    timeout_seconds: int = 15
+    verify_ssl: bool = True
+    fast_interval_minutes: int = 4
+    batch_interval_minutes: int = 240
+    max_workers: int = 4
+
+
 @dataclass
 class SyncConfig:
     """Background scheduler and daily reset timing settings."""
@@ -71,6 +108,8 @@ class AppConfig:
 
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     bpjs: BpjsConfig = field(default_factory=BpjsConfig)
+    aplicares: AplicaresConfig = field(default_factory=AplicaresConfig)
+    satusehat: SatuSehatConfig = field(default_factory=SatuSehatConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     ui: UiConfig = field(default_factory=UiConfig)
 
@@ -146,6 +185,35 @@ def validate_config(config: AppConfig) -> AppConfig:
         raise ConfigError(
             f"Invalid value for 'bpjs.timeout_seconds': must be >= 1, got {config.bpjs.timeout_seconds}"
         )
+    if config.aplicares.timeout_seconds < 1:
+        raise ConfigError(
+            f"Invalid value for 'aplicares.timeout_seconds': must be >= 1, got {config.aplicares.timeout_seconds}"
+        )
+    if config.aplicares.sync_interval_minutes < 1:
+        raise ConfigError(
+            f"Invalid value for 'aplicares.sync_interval_minutes': must be >= 1, got {config.aplicares.sync_interval_minutes}"
+        )
+    if config.aplicares.availability_mode not in _VALID_APLICARES_AVAILABILITY_MODES:
+        raise ConfigError(
+            "Invalid value for 'aplicares.availability_mode': expected 'khanza_service' or 'mixed', "
+            f"got '{config.aplicares.availability_mode}'"
+        )
+    if config.satusehat.timeout_seconds < 1:
+        raise ConfigError(
+            f"Invalid value for 'satusehat.timeout_seconds': must be >= 1, got {config.satusehat.timeout_seconds}"
+        )
+    if config.satusehat.fast_interval_minutes < 1:
+        raise ConfigError(
+            f"Invalid value for 'satusehat.fast_interval_minutes': must be >= 1, got {config.satusehat.fast_interval_minutes}"
+        )
+    if config.satusehat.batch_interval_minutes < 1:
+        raise ConfigError(
+            f"Invalid value for 'satusehat.batch_interval_minutes': must be >= 1, got {config.satusehat.batch_interval_minutes}"
+        )
+    if not (1 <= config.satusehat.max_workers <= 16):
+        raise ConfigError(
+            f"Invalid value for 'satusehat.max_workers': must be between 1 and 16, got {config.satusehat.max_workers}"
+        )
     if config.sync.interval_minutes < 1:
         raise ConfigError(
             f"Invalid value for 'sync.interval_minutes': must be >= 1, got {config.sync.interval_minutes}"
@@ -195,6 +263,8 @@ def load_config(path: Path) -> AppConfig:
     config = AppConfig(
         database=_build_section(DatabaseConfig, raw_data, "database"),
         bpjs=_build_section(BpjsConfig, raw_data, "bpjs"),
+        aplicares=_build_section(AplicaresConfig, raw_data, "aplicares"),
+        satusehat=_build_section(SatuSehatConfig, raw_data, "satusehat"),
         sync=_build_section(SyncConfig, raw_data, "sync"),
         ui=_build_section(UiConfig, raw_data, "ui"),
     )
@@ -208,6 +278,8 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
     """Apply ``MJKN_*`` environment variable overrides over a loaded ``AppConfig``."""
     db = DatabaseConfig(**asdict(config.database))
     bpjs = BpjsConfig(**asdict(config.bpjs))
+    aplicares = AplicaresConfig(**asdict(config.aplicares))
+    satusehat = SatuSehatConfig(**asdict(config.satusehat))
     sync = SyncConfig(**asdict(config.sync))
     ui = UiConfig(**asdict(config.ui))
 
@@ -224,6 +296,28 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
         ("MJKN_BPJS_USER_KEY", bpjs, "user_key", str),
         ("MJKN_BPJS_TIMEOUT_SECONDS", bpjs, "timeout_seconds", int),
         ("MJKN_BPJS_VERIFY_SSL", bpjs, "verify_ssl", bool),
+        ("MJKN_APLICARES_ENABLED", aplicares, "enabled", bool),
+        ("MJKN_APLICARES_BASE_URL", aplicares, "base_url", str),
+        ("MJKN_APLICARES_KODE_PPK", aplicares, "kode_ppk", str),
+        ("MJKN_APLICARES_CONS_ID", aplicares, "cons_id", str),
+        ("MJKN_APLICARES_SECRET_KEY", aplicares, "secret_key", str),
+        ("MJKN_APLICARES_USER_KEY", aplicares, "user_key", str),
+        ("MJKN_APLICARES_TIMEOUT_SECONDS", aplicares, "timeout_seconds", int),
+        ("MJKN_APLICARES_VERIFY_SSL", aplicares, "verify_ssl", bool),
+        ("MJKN_APLICARES_SYNC_INTERVAL_MINUTES", aplicares, "sync_interval_minutes", int),
+        ("MJKN_APLICARES_UPDATE_LOCAL_TABLE", aplicares, "update_local_table", bool),
+        ("MJKN_APLICARES_AVAILABILITY_MODE", aplicares, "availability_mode", str),
+        ("MJKN_SATUSEHAT_ENABLED", satusehat, "enabled", bool),
+        ("MJKN_SATUSEHAT_AUTH_URL", satusehat, "auth_url", str),
+        ("MJKN_SATUSEHAT_FHIR_URL", satusehat, "fhir_url", str),
+        ("MJKN_SATUSEHAT_ORGANIZATION_ID", satusehat, "organization_id", str),
+        ("MJKN_SATUSEHAT_CLIENT_ID", satusehat, "client_id", str),
+        ("MJKN_SATUSEHAT_CLIENT_SECRET", satusehat, "client_secret", str),
+        ("MJKN_SATUSEHAT_TIMEOUT_SECONDS", satusehat, "timeout_seconds", int),
+        ("MJKN_SATUSEHAT_VERIFY_SSL", satusehat, "verify_ssl", bool),
+        ("MJKN_SATUSEHAT_FAST_INTERVAL_MINUTES", satusehat, "fast_interval_minutes", int),
+        ("MJKN_SATUSEHAT_BATCH_INTERVAL_MINUTES", satusehat, "batch_interval_minutes", int),
+        ("MJKN_SATUSEHAT_MAX_WORKERS", satusehat, "max_workers", int),
         ("MJKN_SYNC_INTERVAL_MINUTES", sync, "interval_minutes", int),
         ("MJKN_SYNC_TRIGGER_SECOND", sync, "trigger_second", int),
         ("MJKN_SYNC_DAILY_RESET_TIME", sync, "daily_reset_time", str),
@@ -245,7 +339,16 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
             raise ConfigError(f"Invalid value for env '{env_name}': {raw_val!r}") from exc
         setattr(target_obj, attr_name, parsed)
 
-    return validate_config(AppConfig(database=db, bpjs=bpjs, sync=sync, ui=ui))
+    return validate_config(
+        AppConfig(
+            database=db,
+            bpjs=bpjs,
+            aplicares=aplicares,
+            satusehat=satusehat,
+            sync=sync,
+            ui=ui,
+        )
+    )
 
 
 def load_runtime_config(path: Path | None = None) -> AppConfig:
@@ -274,6 +377,42 @@ def sanitize_config_for_display(config: AppConfig) -> dict[str, Any]:
             "has_user_key": bool(config.bpjs.user_key),
             "timeout_seconds": config.bpjs.timeout_seconds,
             "verify_ssl": config.bpjs.verify_ssl,
+        },
+        "aplicares": {
+            "enabled": config.aplicares.enabled,
+            "base_url": config.aplicares.base_url,
+            "environment": (
+                "DEV"
+                if any(tok in config.aplicares.base_url.lower() for tok in ("dev", "dvlp"))
+                else "PROD"
+            ),
+            "kode_ppk": config.aplicares.kode_ppk,
+            "has_cons_id": bool(config.aplicares.cons_id),
+            "has_secret_key": bool(config.aplicares.secret_key),
+            "has_user_key": bool(config.aplicares.user_key),
+            "timeout_seconds": config.aplicares.timeout_seconds,
+            "verify_ssl": config.aplicares.verify_ssl,
+            "sync_interval_minutes": config.aplicares.sync_interval_minutes,
+            "update_local_table": config.aplicares.update_local_table,
+            "availability_mode": config.aplicares.availability_mode,
+        },
+        "satusehat": {
+            "enabled": config.satusehat.enabled,
+            "auth_url": config.satusehat.auth_url,
+            "fhir_url": config.satusehat.fhir_url,
+            "environment": (
+                "STAGING"
+                if any(tok in config.satusehat.fhir_url.lower() for tok in ("stg", "staging", "dev"))
+                else "PROD"
+            ),
+            "has_organization_id": bool(config.satusehat.organization_id),
+            "has_client_id": bool(config.satusehat.client_id),
+            "has_client_secret": bool(config.satusehat.client_secret),
+            "timeout_seconds": config.satusehat.timeout_seconds,
+            "verify_ssl": config.satusehat.verify_ssl,
+            "fast_interval_minutes": config.satusehat.fast_interval_minutes,
+            "batch_interval_minutes": config.satusehat.batch_interval_minutes,
+            "max_workers": config.satusehat.max_workers,
         },
         "sync": asdict(config.sync),
         "ui": asdict(config.ui),

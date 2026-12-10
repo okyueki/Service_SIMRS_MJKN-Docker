@@ -77,15 +77,17 @@ Service_SIMRS_MJKN-Docker/
 │   └── API_REFERENCE.md          # Dokumentasi detail seluruh endpoint REST & SSE
 ├── src/mobilejkn/
 │   ├── __init__.py               # Versi paket (0.2.0)
-│   ├── config.py                 # Schema AppConfig, validasi, override ENV, sanitasi display
-│   ├── runner.py                 # Background SyncRunner, penjadwalan, log deque & snapshot
+│   ├── config.py                 # Schema AppConfig (termasuk AplicaresConfig), validasi & sanitasi
+│   ├── runner.py                 # Background SyncRunner (Mobile JKN + Aplicares), log deque & snapshot
 │   ├── bpjs/
+│   │   ├── aplicares_client.py   # HTTP client BPJS Aplicares (kredensial terpisah)
 │   │   ├── auth.py               # HMAC-SHA256 headers, AES-256-CBC & URI-safe LZString
 │   │   └── client.py             # HTTP client BPJS Antrean RS v2
 │   ├── db/
 │   │   ├── connection.py         # DatabaseManager (PyMySQL reconnect & RLock)
 │   │   └── repositories.py       # Query SQL terparameterisasi untuk tabel SIMKES Khanza
 │   ├── services/
+│   │   ├── aplicares_sync.py     # Engine hitung bed live, kroscek RS vs BPJS & sync Aplicares
 │   │   ├── day_mapper.py         # Pemetaan hari Python -> nama hari Khanza (AKHAD..SABTU)
 │   │   ├── queue_queries.py      # Agregasi tabel antrean & status kroscek untuk Web UI
 │   │   ├── scheduler.py          # Kalkulasi jadwal sync & daily reset catch-up
@@ -115,6 +117,7 @@ Pastikan user database MySQL memiliki hak `SELECT` pada tabel-tabel Khanza berik
 | **Antrean Mobile JKN** | `referensi_mobilejkn_bpjs`, `referensi_mobilejkn_bpjs_batal`, `referensi_mobilejkn_bpjs_taskid` | Data booking check-in, antrean batal + status kirim, serta log Task ID lokal yang sudah terkonfirmasi BPJS. |
 | **Registrasi & Master** | `reg_periksa`, `pasien`, `poliklinik`, `dokter` | Data kunjungan onsite/check-in, status pelayanan (`stts`), identitas non-sensitif (`no_rkm_medis`, `nm_pasien`), poli, dan dokter. |
 | **Klinis & Farmasi** | `pemeriksaan_ralan`, `mutasi_berkas`, `resep_obat`, `resep_dokter_racikan` | Sumber timestamp Task 4, Task 5, Task 6, Task 7, dan status resep racikan/non-racikan. |
+| **Aplicares Bed** *(opsional)* | `aplicare_ketersediaan_kamar`, `kamar`, `bangsal`, `setting` | Mapping kelas/bangsal Aplicares, hitung kapasitas & bed `KOSONG` real-time (`statusdata='1'`), serta `setting.kode_ppk`. |
 | **Timeline Tambahan** *(opsional)* | `rawat_jl_dr`, `rawat_jl_pr`, `rawat_jl_drpr`, `permintaan_lab`, `permintaan_radiologi`, `nota_jalan` | Inspeksi jejak layanan klinis & status kroscek pada dashboard (otomatis dilewati dengan aman jika tabel tidak tersedia). |
 
 ---
@@ -236,6 +239,17 @@ Urutan prioritas pemuatan konfigurasi oleh `load_runtime_config()`:
 | `MJKN_BPJS_USER_KEY` | User Key Antrean RS BPJS | `""` | — |
 | `MJKN_BPJS_TIMEOUT_SECONDS` | Timeout HTTP client BPJS (detik) | `15` | `>= 1` |
 | `MJKN_BPJS_VERIFY_SSL` | Verifikasi sertifikat SSL (`true`/`false`) | `false` | **Set `true` di PROD** |
+| `MJKN_APLICARES_ENABLED` | Aktifkan auto-sync Aplicares di background | `false` | `true`/`false` |
+| `MJKN_APLICARES_BASE_URL` | Base URL Web Service Aplicares BPJS | `https://new-api.bpjs-kesehatan.go.id/aplicaresws` | Otomatis dinormalisasi ke `.../rest` |
+| `MJKN_APLICARES_KODE_PPK` | Kode PPK faskes untuk Aplicares | `""` | Kosong = baca otomatis `setting.kode_ppk` |
+| `MJKN_APLICARES_CONS_ID` | Consumer ID khusus Aplicares | `""` | Terpisah dari `MJKN_BPJS_CONS_ID` |
+| `MJKN_APLICARES_SECRET_KEY` | Secret Key khusus Aplicares | `""` | Terpisah dari `MJKN_BPJS_SECRET_KEY` |
+| `MJKN_APLICARES_USER_KEY` | User Key khusus Aplicares | `""` | Terpisah dari `MJKN_BPJS_USER_KEY` |
+| `MJKN_APLICARES_TIMEOUT_SECONDS` | Timeout HTTP client Aplicares (detik) | `15` | `>= 1` |
+| `MJKN_APLICARES_VERIFY_SSL` | Verifikasi SSL Aplicares (`true`/`false`) | `false` | Set `true` jika sertifikat valid |
+| `MJKN_APLICARES_SYNC_INTERVAL_MINUTES` | Interval auto-sync Aplicares (menit) | `60` | `>= 1` |
+| `MJKN_APLICARES_UPDATE_LOCAL_TABLE` | Sinkronkan angka ke `aplicare_ketersediaan_kamar` | `true` | `true`/`false` |
+| `MJKN_APLICARES_AVAILABILITY_MODE` | Cara isi `tersediapria`/`wanita`/`priawanita` | `khanza_service` | `khanza_service` (ketiganya = `tersedia`) atau `mixed` (`0, 0, tersedia`) |
 | `MJKN_SYNC_INTERVAL_MINUTES` | Interval siklus sync otomatis (menit) | `5` | `>= 1` |
 | `MJKN_SYNC_TRIGGER_SECOND` | Detik pemicu tiap kelipatan interval | `1` | `0` – `59` |
 | `MJKN_SYNC_DAILY_RESET_TIME` | Jam reset filter tanggal harian | `01:01:01` | Format `HH:MM:SS` |
@@ -263,8 +277,11 @@ Buka `http://<host-server>:5105` pada browser. Header selalu menampilkan badge l
    - **Data Pendaftaran BPJS**: Menarik antrean di server BPJS (`Per Tanggal` atau `Aktif`) beserta hasil kroscek terhadap data Khanza lokal.
    - **Jadwal Dokter HFIS**: Mengecek jadwal HFIS berdasarkan Kode Poli BPJS dan membandingkannya dengan tabel `jadwal` Khanza.
 4. **Diagnostik & Config**:
-   - Jalankan **Test Koneksi DB**, **Test Koneksi BPJS** (memvalidasi signature + dekripsi AES-256-CBC/LZString via `/ref/poli`), dan **Cek Mapping DB** (mendeteksi poli/dokter yang belum dimapping serta registrasi hari ini tanpa `jadwal`).
+   - Jalankan **Test Koneksi DB**, **Test Koneksi BPJS** (memvalidasi signature + dekripsi AES-256-CBC/LZString via `/ref/poli`), **Test Koneksi Aplicares** (via `/rest/ref/kelas`), dan **Cek Mapping DB** (mendeteksi poli/dokter yang belum dimapping serta registrasi hari ini tanpa `jadwal`).
    - Menampilkan konfigurasi aktif secara read-only dengan seluruh kredensial disembunyikan (`has_password`, `has_cons_id`, `has_secret_key`, `has_user_key`).
+5. **Aplicares Bed (`05 Aplicares Bed`)**:
+   - Menampilkan kroscek langsung kapasitas & bed kosong Khanza (`kamar` + `bangsal` + `aplicare_ketersediaan_kamar`) vs data terdaftar di server BPJS Aplicares (`/rest/bed/read/{kodeppk}/...`).
+   - Mendukung **Sync Semua ke BPJS**, **Referensi Kelas** (`/rest/ref/kelas`), **Tambah/Create Ruangan** (`/rest/bed/create/{kodeppk}`), **Update Ruangan** (`/rest/bed/update/{kodeppk}`), dan **Hapus Ruangan** (`/rest/bed/delete/{kodeppk}`).
 
 ---
 
@@ -288,10 +305,17 @@ Buka `http://<host-server>:5105` pada browser. Header selalu menampilkan badge l
 | `GET` | `/api/config` | Tampilkan konfigurasi aktif tersanitasi (tanpa rahasia) |
 | `GET` | `/api/diagnostics/db` | Uji koneksi MySQL/MariaDB |
 | `GET` | `/api/diagnostics/bpjs` | Uji koneksi, signature & dekripsi BPJS |
+| `GET` | `/api/diagnostics/aplicares` | Uji koneksi & kredensial Aplicares (`/rest/ref/kelas`) |
 | `GET` | `/api/diagnostics/mapping` | Audit `password_asuransi`, `maping_poli_bpjs`, `maping_dokter_dpjpvclaim` & `jadwal` |
 | `GET` | `/api/bpjs/dashboard` | Dashboard waktu tunggu BPJS (harian/bulanan) |
 | `GET` | `/api/bpjs/pendaftaran` | Data pendaftaran BPJS + kroscek lokal |
 | `GET` | `/api/bpjs/jadwal` | Jadwal dokter HFIS + pembandingan jadwal Khanza |
+| `GET` | `/api/aplicares/rooms` | Kroscek kamar RS real-time vs server BPJS Aplicares |
+| `GET` | `/api/aplicares/ref-kelas` | Ambil daftar referensi kode kelas BPJS Aplicares |
+| `POST` | `/api/aplicares/sync` | Jalankan sinkronisasi seluruh bed Aplicares sekarang |
+| `POST` | `/api/aplicares/rooms/create` | Daftarkan ruangan baru ke Aplicares BPJS (+ opsi simpan lokal) |
+| `POST` | `/api/aplicares/rooms/update` | Update kapasitas/tersedia satu ruangan ke Aplicares BPJS |
+| `POST` | `/api/aplicares/rooms/delete` | Hapus satu ruangan dari Aplicares BPJS |
 
 Detail schema request/response dan kode error tersedia di [docs/API_REFERENCE.md](docs/API_REFERENCE.md).
 

@@ -74,6 +74,133 @@ class MobileJknRepository:
             return ""
         return str(row["kd_pj"]).strip()
 
+    def get_kode_ppk(self) -> str:
+        """Return the hospital PPK code configured in setting."""
+        row = self._fetchone("SELECT kode_ppk FROM setting LIMIT 1")
+        if not row or row.get("kode_ppk") is None:
+            return ""
+        return str(row["kode_ppk"]).strip()
+
+    def get_aplicares_rooms_with_live_counts(self) -> list[dict[str, Any]]:
+        """Return Aplicares room mappings enriched with live bed capacity and availability."""
+        sql = (
+            "SELECT "
+            "ak.kode_kelas_aplicare, "
+            "ak.kd_bangsal, "
+            "b.nm_bangsal, "
+            "ak.kelas, "
+            "ak.kapasitas AS stored_kapasitas, "
+            "ak.tersedia AS stored_tersedia, "
+            "ak.tersediapria AS stored_tersediapria, "
+            "ak.tersediawanita AS stored_tersediawanita, "
+            "ak.tersediapriawanita AS stored_tersediapriawanita, "
+            "COALESCE(k.kapasitas_live, 0) AS kapasitas_live, "
+            "COALESCE(k.tersedia_live, 0) AS tersedia_live "
+            "FROM aplicare_ketersediaan_kamar AS ak "
+            "INNER JOIN bangsal AS b ON ak.kd_bangsal = b.kd_bangsal "
+            "LEFT JOIN ("
+            "SELECT kd_bangsal, kelas, "
+            "COUNT(kd_kamar) AS kapasitas_live, "
+            "SUM(CASE WHEN status = 'KOSONG' THEN 1 ELSE 0 END) AS tersedia_live "
+            "FROM kamar WHERE statusdata = '1' "
+            "GROUP BY kd_bangsal, kelas"
+            ") AS k ON ak.kd_bangsal = k.kd_bangsal AND ak.kelas = k.kelas "
+            "ORDER BY b.nm_bangsal ASC, ak.kode_kelas_aplicare ASC"
+        )
+        return self._fetchall(sql)
+
+    def update_local_aplicares_availability(
+        self,
+        kode_kelas_aplicare: str,
+        kd_bangsal: str,
+        kelas: str,
+        *,
+        kapasitas: int,
+        tersedia: int,
+        tersediapria: int,
+        tersediawanita: int,
+        tersediapriawanita: int,
+    ) -> int:
+        """Update cached bed counts inside ``aplicare_ketersediaan_kamar``."""
+        sql = (
+            "UPDATE aplicare_ketersediaan_kamar "
+            "SET kapasitas = %s, tersedia = %s, "
+            "tersediapria = %s, tersediawanita = %s, tersediapriawanita = %s "
+            "WHERE kode_kelas_aplicare = %s AND kd_bangsal = %s AND kelas = %s"
+        )
+        return self._execute(
+            sql,
+            (
+                int(kapasitas),
+                int(tersedia),
+                int(tersediapria),
+                int(tersediawanita),
+                int(tersediapriawanita),
+                kode_kelas_aplicare,
+                kd_bangsal,
+                kelas,
+            ),
+        )
+
+    def upsert_local_aplicares_room(
+        self,
+        kode_kelas_aplicare: str,
+        kd_bangsal: str,
+        kelas: str,
+        *,
+        kapasitas: int,
+        tersedia: int,
+        tersediapria: int,
+        tersediawanita: int,
+        tersediapriawanita: int,
+    ) -> None:
+        """Insert or update a room mapping row in ``aplicare_ketersediaan_kamar``."""
+        sql = (
+            "INSERT INTO aplicare_ketersediaan_kamar "
+            "(kode_kelas_aplicare, kd_bangsal, kelas, kapasitas, tersedia, "
+            "tersediapria, tersediawanita, tersediapriawanita) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE "
+            "kapasitas = VALUES(kapasitas), tersedia = VALUES(tersedia), "
+            "tersediapria = VALUES(tersediapria), tersediawanita = VALUES(tersediawanita), "
+            "tersediapriawanita = VALUES(tersediapriawanita)"
+        )
+        self._execute(
+            sql,
+            (
+                kode_kelas_aplicare,
+                kd_bangsal,
+                kelas,
+                int(kapasitas),
+                int(tersedia),
+                int(tersediapria),
+                int(tersediawanita),
+                int(tersediapriawanita),
+            ),
+        )
+
+    def delete_local_aplicares_room(self, kode_kelas_aplicare: str, kd_bangsal: str) -> int:
+        """Delete a mapping row from ``aplicare_ketersediaan_kamar``."""
+        return self._execute(
+            "DELETE FROM aplicare_ketersediaan_kamar "
+            "WHERE kode_kelas_aplicare = %s AND kd_bangsal = %s",
+            (kode_kelas_aplicare, kd_bangsal),
+        )
+
+    def get_aplicares_bangsal_kelas_options(self) -> list[dict[str, Any]]:
+        """Return active ward+class combinations from ``kamar`` and ``bangsal``."""
+        sql = (
+            "SELECT k.kd_bangsal, b.nm_bangsal, k.kelas, "
+            "COUNT(k.kd_kamar) AS kapasitas_live, "
+            "SUM(CASE WHEN k.status = 'KOSONG' THEN 1 ELSE 0 END) AS tersedia_live "
+            "FROM kamar AS k "
+            "INNER JOIN bangsal AS b ON k.kd_bangsal = b.kd_bangsal "
+            "WHERE k.statusdata = '1' AND b.status = '1' "
+            "GROUP BY k.kd_bangsal, b.nm_bangsal, k.kelas "
+            "ORDER BY b.nm_bangsal ASC, k.kelas ASC"
+        )
+        return self._fetchall(sql)
+
     def get_pending_cancellations(self, tgl1: date, tgl2: date) -> list[dict[str, Any]]:
         """Return unsent cancellations and sent cancellations still missing Task 99."""
         start = "SUBDATE(%s, INTERVAL 6 DAY)" if tgl1 == tgl2 else "%s"

@@ -312,8 +312,45 @@ Menguji koneksi MySQL/MariaDB (`SELECT 1`). Mengembalikan `{"ok": bool, "message
 ### `GET /api/diagnostics/bpjs`
 Menguji konektivitas BPJS, HMAC signature, dan dekripsi AES-256-CBC + LZString via `GET /ref/poli`.
 
+### `GET /api/diagnostics/aplicares`
+Menguji konektivitas dan kredensial terpisah BPJS Aplicares via `GET /rest/ref/kelas`.
+
 ### `GET /api/diagnostics/mapping`
 Memeriksa kelengkapan `password_asuransi.kd_pj`, poli belum dimapping di `maping_poli_bpjs`, dokter belum dimapping di `maping_dokter_dpjpvclaim`, serta registrasi hari ini yang belum memiliki `jadwal`.
+
+---
+
+## 7. BPJS Aplicares (Ketersediaan Kamar)
+
+### `GET /api/aplicares/rooms`
+Mengambil seluruh mapping pada `aplicare_ketersediaan_kamar` dengan kapasitas & ketersediaan real-time dari `kamar` (`statusdata='1'`) dan membandingkannya dengan `GET /rest/bed/read/{kodeppk}/{start}/{limit}` di server BPJS.
+
+- **Query Parameters:** `fetch_bpjs` (`bool`, default `true`).
+
+### `GET /api/aplicares/ref-kelas`
+Mengambil daftar referensi kode kelas kamar dari `GET /rest/ref/kelas`.
+
+### `POST /api/aplicares/sync`
+Menjalankan satu siklus sinkronisasi Aplicares (`AplicaresSyncEngine.run_sync`) untuk seluruh ruangan pada `aplicare_ketersediaan_kamar`.
+
+### `POST /api/aplicares/rooms/create` & `POST /api/aplicares/rooms/update`
+Mendaftarkan (`/rest/bed/create/{kodeppk}`) atau memperbarui (`/rest/bed/update/{kodeppk}`) satu ruangan ke BPJS Aplicares serta opsional menyimpannya ke tabel lokal `aplicare_ketersediaan_kamar`.
+
+**Request Body:**
+```json
+{
+  "kodekelas": "VIP",
+  "koderuang": "B01",
+  "namaruang": "Anggrek VIP",
+  "kelas": "Kelas VIP",
+  "kapasitas": 10,
+  "tersedia": 4,
+  "save_local": true
+}
+```
+
+### `POST /api/aplicares/rooms/delete`
+Menghapus satu ruangan pada server BPJS Aplicares (`POST /rest/bed/delete/{kodeppk}`) dan opsional menghapus baris mapping lokal (`delete_local: true`).
 
 ---
 

@@ -14,11 +14,20 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, Field
 
+from mobilejkn.bpjs.aplicares_client import AplicaresClient, is_aplicares_ok
 from mobilejkn.bpjs.client import MobileJknClient
 from mobilejkn.config import AppConfig, load_runtime_config, sanitize_config_for_display
 from mobilejkn.db.connection import DatabaseManager
 from mobilejkn.db.repositories import MobileJknRepository, format_mapping_diagnostics
 from mobilejkn.runner import SyncRunner
+from mobilejkn.satusehat.client import SatuSehatClient
+from mobilejkn.satusehat.repository import SatuSehatRepository
+from mobilejkn.services.aplicares_sync import (
+    build_aplicares_bed_payload,
+    compute_gender_availability,
+    merge_aplicares_cross_check,
+    resolve_aplicares_ppk,
+)
 from mobilejkn.services.day_mapper import indonesian_day_name
 from mobilejkn.services.queue_queries import fetch_queue_tables, resolve_sync_note
 from mobilejkn.services.service_detector import (
@@ -26,7 +35,7 @@ from mobilejkn.services.service_detector import (
     build_manual_task_plan,
     validate_manual_task_selection,
 )
-from mobilejkn.services.sync_engine import MobileJknSyncEngine
+from mobilejkn.services.sync_engine import MobileJknSyncEngine, SyncEvent
 from mobilejkn.services.task_calculator import _normalize_time_str
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -56,6 +65,28 @@ class ManualSendRequest(BaseModel):
     no_rawat: str = Field(min_length=1)
     tasks: list[ManualTaskItemIn] = Field(min_length=1)
     include_add_antrean: bool = True
+
+
+class AplicaresRoomUpsertRequest(BaseModel):
+    kodekelas: str = Field(min_length=1)
+    koderuang: str = Field(min_length=1)
+    namaruang: str = Field(min_length=1)
+    kelas: str = ""
+    kapasitas: int = Field(ge=0)
+    tersedia: int = Field(ge=0)
+    save_local: bool = True
+
+
+class AplicaresRoomDeleteRequest(BaseModel):
+    kodekelas: str = Field(min_length=1)
+    koderuang: str = Field(min_length=1)
+    delete_local: bool = False
+
+
+class SatuSehatSyncRequest(BaseModel):
+    mode: Literal["full", "fast"] = "full"
+    tanggal1: date | None = None
+    tanggal2: date | None = None
 
 
 def get_runner(request: Request) -> SyncRunner:
@@ -390,6 +421,331 @@ def diag_mapping(runner: RunnerDep) -> dict[str, Any]:
             return {"ok": ok, "message": short_msg, "detail": detail}
     except Exception as exc:
         return {"ok": False, "message": str(exc), "detail": ""}
+
+
+@router.get("/api/diagnostics/aplicares")
+def diag_aplicares(runner: RunnerDep) -> dict[str, Any]:
+    try:
+        with closing(AplicaresClient(runner.config.aplicares)) as client:
+            ok, msg = client.test_connection()
+    except Exception as exc:
+        ok, msg = False, str(exc)
+    return {"ok": ok, "message": msg, "detail": ""}
+
+
+@router.get("/api/diagnostics/satusehat")
+def diag_satusehat(runner: RunnerDep) -> dict[str, Any]:
+    try:
+        with closing(SatuSehatClient(runner.config.satusehat)) as client:
+            ok, msg = client.test_connection()
+    except Exception as exc:
+        ok, msg = False, str(exc)
+    return {"ok": ok, "message": msg, "detail": ""}
+
+
+@router.get("/api/satusehat/summary")
+def get_satusehat_summary(
+    runner: RunnerDep,
+    tanggal1: Annotated[date | None, Query()] = None,
+    tanggal2: Annotated[date | None, Query()] = None,
+) -> dict[str, Any]:
+    default_t1, default_t2 = runner.current_date_range()
+    t1 = tanggal1 or default_t1
+    t2 = tanggal2 or default_t2
+    if t2 < t1:
+        raise HTTPException(status_code=400, detail="tanggal2 harus >= tanggal1")
+
+    cfg = runner.config.satusehat
+    try:
+        with _db_scope(runner.config) as (db, _repo):
+            ss_repo = SatuSehatRepository(db)
+            items = ss_repo.get_resource_status_summary(t1, t2)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal memuat ringkasan Satu Sehat: {exc}") from exc
+
+    return {
+        "tanggal1": t1.isoformat(),
+        "tanggal2": t2.isoformat(),
+        "enabled": cfg.enabled,
+        "environment": (
+            "STAGING"
+            if any(tok in cfg.fhir_url.lower() for tok in ("stg", "staging", "dev"))
+            else "PROD"
+        ),
+        "has_organization_id": bool(cfg.organization_id.strip()),
+        "has_credentials": bool(cfg.client_id.strip() and cfg.client_secret.strip()),
+        "items": items,
+        "totals": {
+            "total": sum(i["total"] for i in items),
+            "sent": sum(i["sent"] for i in items),
+            "pending": sum(i["pending"] for i in items),
+        },
+    }
+
+
+@router.post("/api/satusehat/sync")
+def trigger_satusehat_sync(
+    runner: RunnerDep,
+    body: SatuSehatSyncRequest | None = None,
+) -> dict[str, Any]:
+    req = body or SatuSehatSyncRequest()
+    if req.tanggal1 and req.tanggal2 and req.tanggal2 < req.tanggal1:
+        raise HTTPException(status_code=400, detail="tanggal2 harus >= tanggal1")
+    summary = runner.run_satusehat_cycle(
+        fast_only=(req.mode == "fast"),
+        tanggal1=req.tanggal1,
+        tanggal2=req.tanggal2,
+    )
+    if summary is None:
+        return {
+            "ok": False,
+            "skipped": True,
+            "message": "Sinkronisasi Satu Sehat masih berjalan atau gagal diinisialisasi.",
+            "mode": req.mode,
+            "processed": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "skipped_rows": 0,
+            "by_resource": {},
+            "errors": [],
+        }
+    return {
+        "ok": summary.failed == 0 and not (summary.errors and summary.succeeded == 0),
+        "skipped": False,
+        "message": (
+            f"Satu Sehat ({summary.mode}) selesai: "
+            f"{summary.succeeded} sukses, {summary.failed} gagal, {summary.skipped} dilewati."
+        ),
+        "mode": summary.mode,
+        "processed": summary.processed,
+        "succeeded": summary.succeeded,
+        "failed": summary.failed,
+        "skipped_rows": summary.skipped,
+        "by_resource": summary.by_resource,
+        "errors": summary.errors[:20],
+    }
+
+
+def _upsert_aplicares_room(
+    mode: Literal["create", "update"],
+    body: AplicaresRoomUpsertRequest,
+    runner: RunnerDep,
+) -> dict[str, Any]:
+    cfg = runner.config.aplicares
+    payload = build_aplicares_bed_payload(
+        kodekelas=body.kodekelas,
+        koderuang=body.koderuang,
+        namaruang=body.namaruang,
+        kapasitas=body.kapasitas,
+        tersedia=body.tersedia,
+        availability_mode=cfg.availability_mode,
+    )
+    local_saved = False
+    local_note = ""
+    try:
+        with _db_scope(runner.config) as (_db, repo), closing(AplicaresClient(cfg)) as client:
+            kode_ppk = resolve_aplicares_ppk(cfg.kode_ppk, repo)
+            if not kode_ppk:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Kode PPK kosong (isi aplicares.kode_ppk atau setting.kode_ppk).",
+                )
+            resp = (
+                client.create_bed(kode_ppk, payload)
+                if mode == "create"
+                else client.update_bed(kode_ppk, payload)
+            )
+            ok = is_aplicares_ok(resp)
+            if ok and body.save_local:
+                kelas_clean = body.kelas.strip()
+                if kelas_clean:
+                    pria, wanita, mix = compute_gender_availability(
+                        body.tersedia, availability_mode=cfg.availability_mode
+                    )
+                    repo.upsert_local_aplicares_room(
+                        body.kodekelas.strip(),
+                        body.koderuang.strip(),
+                        kelas_clean,
+                        kapasitas=body.kapasitas,
+                        tersedia=body.tersedia,
+                        tersediapria=pria,
+                        tersediawanita=wanita,
+                        tersediapriawanita=mix,
+                    )
+                    local_saved = True
+                else:
+                    local_note = "Mapping lokal tidak disimpan karena Kelas Khanza kosong."
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal {mode} ruangan Aplicares: {exc}") from exc
+
+    runner.record_sync_event(
+        SyncEvent(
+            level="success" if ok else "warning",
+            message=(
+                f"Aplicares /bed/{mode} {body.kodekelas.strip()}/{body.koderuang.strip()}: "
+                f"{resp.code} {resp.message}"
+            ),
+            timestamp=datetime.now(),
+            category="aplicares",
+        )
+    )
+    return {
+        "ok": ok,
+        "code": resp.code,
+        "message": resp.message,
+        "local_saved": local_saved,
+        "local_note": local_note,
+        "payload": payload,
+    }
+
+
+@router.get("/api/aplicares/ref-kelas")
+def get_aplicares_ref_kelas(runner: RunnerDep) -> dict[str, Any]:
+    try:
+        with closing(AplicaresClient(runner.config.aplicares)) as client:
+            resp, items = client.get_ref_kelas()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal mengambil referensi kelas Aplicares: {exc}") from exc
+    return {
+        "ok": is_aplicares_ok(resp),
+        "code": resp.code,
+        "message": resp.message,
+        "items": items,
+    }
+
+
+@router.get("/api/aplicares/rooms")
+def get_aplicares_rooms(
+    runner: RunnerDep,
+    fetch_bpjs: Annotated[bool, Query()] = True,
+) -> dict[str, Any]:
+    cfg = runner.config.aplicares
+    try:
+        with _db_scope(runner.config) as (_db, repo):
+            kode_ppk = resolve_aplicares_ppk(cfg.kode_ppk, repo)
+            local_rows = repo.get_aplicares_rooms_with_live_counts()
+            options = repo.get_aplicares_bangsal_kelas_options()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal memuat data kamar Khanza: {exc}") from exc
+
+    bpjs_rows: list[dict[str, Any]] = []
+    bpjs_ok = False
+    bpjs_message = "Pengambilan server BPJS dilewati."
+    if fetch_bpjs:
+        if not kode_ppk:
+            bpjs_message = "Kode PPK kosong (isi aplicares.kode_ppk atau setting.kode_ppk)."
+        elif not cfg.cons_id.strip() or not cfg.secret_key.strip():
+            bpjs_message = "Cons ID / Secret Key Aplicares belum diisi."
+        else:
+            try:
+                with closing(AplicaresClient(cfg)) as client:
+                    resp, bpjs_rows = client.read_all_beds(kode_ppk)
+                bpjs_ok = is_aplicares_ok(resp)
+                bpjs_message = (
+                    f"Server BPJS mencatat {len(bpjs_rows)} ruangan."
+                    if bpjs_ok
+                    else f"BPJS ({resp.code or '-'}): {resp.message or 'Gagal membaca bed'}"
+                )
+            except Exception as exc:
+                bpjs_message = f"Gagal membaca server BPJS Aplicares: {exc}"
+
+    merged = merge_aplicares_cross_check(
+        local_rows, bpjs_rows, availability_mode=cfg.availability_mode
+    )
+    return {
+        "kode_ppk": kode_ppk,
+        "enabled": cfg.enabled,
+        "bpjs_ok": bpjs_ok,
+        "bpjs_message": bpjs_message,
+        "items": merged,
+        "options": options,
+        "counts": {
+            "total": len(merged),
+            "cocok": sum(1 for item in merged if item["match_status"] == "Cocok"),
+            "perlu_sync": sum(1 for item in merged if item["match_status"] == "Perlu Sync"),
+            "belum_di_bpjs": sum(1 for item in merged if item["match_status"] == "Belum di BPJS"),
+            "hanya_di_bpjs": sum(1 for item in merged if item["match_status"] == "Hanya di BPJS"),
+        },
+    }
+
+
+@router.post("/api/aplicares/sync")
+def trigger_aplicares_sync(runner: RunnerDep) -> dict[str, Any]:
+    summary = runner.run_aplicares_cycle()
+    if summary is None:
+        return {
+            "ok": False,
+            "skipped": True,
+            "message": "Sinkronisasi Aplicares masih berjalan atau gagal diinisialisasi.",
+            "total_rooms": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "errors": [],
+        }
+    return {
+        "ok": summary.failed == 0,
+        "skipped": False,
+        "message": f"Sync Aplicares selesai ({summary.succeeded} sukses, {summary.failed} gagal).",
+        "total_rooms": summary.total_rooms,
+        "succeeded": summary.succeeded,
+        "failed": summary.failed,
+        "errors": summary.errors,
+    }
+
+
+@router.post("/api/aplicares/rooms/create")
+def create_aplicares_room(
+    body: AplicaresRoomUpsertRequest,
+    runner: RunnerDep,
+) -> dict[str, Any]:
+    return _upsert_aplicares_room("create", body, runner)
+
+
+@router.post("/api/aplicares/rooms/update")
+def update_aplicares_room(
+    body: AplicaresRoomUpsertRequest,
+    runner: RunnerDep,
+) -> dict[str, Any]:
+    return _upsert_aplicares_room("update", body, runner)
+
+
+@router.post("/api/aplicares/rooms/delete")
+def delete_aplicares_room(
+    body: AplicaresRoomDeleteRequest,
+    runner: RunnerDep,
+) -> dict[str, Any]:
+    cfg = runner.config.aplicares
+    try:
+        with _db_scope(runner.config) as (_db, repo), closing(AplicaresClient(cfg)) as client:
+            kode_ppk = resolve_aplicares_ppk(cfg.kode_ppk, repo)
+            if not kode_ppk:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Kode PPK kosong (isi aplicares.kode_ppk atau setting.kode_ppk).",
+                )
+            resp = client.delete_bed(kode_ppk, body.kodekelas, body.koderuang)
+            ok = is_aplicares_ok(resp)
+            if ok and body.delete_local:
+                repo.delete_local_aplicares_room(body.kodekelas.strip(), body.koderuang.strip())
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal menghapus ruangan Aplicares: {exc}") from exc
+
+    runner.record_sync_event(
+        SyncEvent(
+            level="success" if ok else "warning",
+            message=(
+                f"Aplicares /bed/delete {body.kodekelas.strip()}/{body.koderuang.strip()}: "
+                f"{resp.code} {resp.message}"
+            ),
+            timestamp=datetime.now(),
+            category="aplicares",
+        )
+    )
+    return {"ok": ok, "code": resp.code, "message": resp.message}
 
 
 def _norm_jam_range(raw: Any) -> str:

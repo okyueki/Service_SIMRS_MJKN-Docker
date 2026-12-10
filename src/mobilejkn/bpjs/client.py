@@ -24,6 +24,51 @@ class BpjsResponse:
     raw: dict[str, Any]
 
 
+def execute_bpjs_json_request(
+    session: requests.Session,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout_seconds: int = 15,
+    verify_ssl: bool = False,
+) -> BpjsResponse:
+    """Send an HTTP request to a BPJS REST endpoint and parse its metadata envelope."""
+    # Suppress urllib3 SSL verification warnings only for requests configured with verify_ssl=False.
+    warning_ctx = warnings.catch_warnings() if not verify_ssl else contextlib.nullcontext()
+    with warning_ctx:
+        if not verify_ssl:
+            warnings.simplefilter("ignore", InsecureRequestWarning)
+        if method == "GET":
+            response = session.get(
+                url,
+                headers=headers,
+                timeout=timeout_seconds,
+                verify=verify_ssl,
+            )
+        else:
+            response = session.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=timeout_seconds,
+                verify=verify_ssl,
+            )
+
+    response.raise_for_status()
+    data = response.json()
+    metadata = data.get("metadata") if isinstance(data, dict) else None
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    raw_code = metadata.get("code")
+    raw_message = metadata.get("message")
+    code = "" if raw_code is None else str(raw_code).strip()
+    message = "" if raw_message is None else str(raw_message).strip()
+    return BpjsResponse(code=code, message=message, raw=data)
+
+
 class MobileJknClient:
     """Client for posting Antrean RS updates to BPJS Mobile JKN."""
 
@@ -53,43 +98,15 @@ class MobileJknClient:
             self._config.user_key,
             utc=utc,
         )
-
-        # Suppress urllib3 SSL verification warnings only for requests configured with verify_ssl=False.
-        warning_ctx = (
-            warnings.catch_warnings()
-            if not self._config.verify_ssl
-            else contextlib.nullcontext()
+        return execute_bpjs_json_request(
+            self._session,
+            method,
+            url,
+            headers,
+            payload,
+            timeout_seconds=self._config.timeout_seconds,
+            verify_ssl=self._config.verify_ssl,
         )
-        with warning_ctx:
-            if not self._config.verify_ssl:
-                warnings.simplefilter("ignore", InsecureRequestWarning)
-            if method == "GET":
-                response = self._session.get(
-                    url,
-                    headers=headers,
-                    timeout=self._config.timeout_seconds,
-                    verify=self._config.verify_ssl,
-                )
-            else:
-                response = self._session.post(
-                    url,
-                    json=payload,
-                    headers=headers,
-                    timeout=self._config.timeout_seconds,
-                    verify=self._config.verify_ssl,
-                )
-
-        response.raise_for_status()
-        data = response.json()
-        metadata = data.get("metadata") if isinstance(data, dict) else None
-        if not isinstance(metadata, dict):
-            metadata = {}
-
-        raw_code = metadata.get("code")
-        raw_message = metadata.get("message")
-        code = "" if raw_code is None else str(raw_code)
-        message = "" if raw_message is None else str(raw_message)
-        return BpjsResponse(code=code, message=message, raw=data)
 
     def _decode_response_payload(self, resp: BpjsResponse, utc: str) -> Any:
         raw_payload = resp.raw.get("response") if isinstance(resp.raw, dict) else None

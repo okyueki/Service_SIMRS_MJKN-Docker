@@ -11,10 +11,15 @@ import logging
 import threading
 from typing import Any
 
+from mobilejkn.bpjs.aplicares_client import AplicaresClient
 from mobilejkn.bpjs.client import MobileJknClient
-from mobilejkn.config import AppConfig
+from mobilejkn.config import AppConfig, SyncConfig
 from mobilejkn.db.connection import DatabaseManager
 from mobilejkn.db.repositories import MobileJknRepository
+from mobilejkn.satusehat.client import SatuSehatClient
+from mobilejkn.satusehat.repository import SatuSehatRepository
+from mobilejkn.services.aplicares_sync import AplicaresSyncEngine, AplicaresSyncSummary
+from mobilejkn.services.satusehat_sync import SatuSehatSyncEngine, SatuSehatSyncSummary
 from mobilejkn.services.scheduler import (
     parse_reset_time,
     seconds_until_next_sync,
@@ -57,15 +62,22 @@ class SyncRunner:
         self._tanggal2 = tanggal2 or today
 
         self._lock = threading.RLock()
-        self._state_cv = threading.Condition(self._lock)
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._ss_lock = threading.RLock()
+        self._ss_wake_event = threading.Event()
+        self._ss_thread: threading.Thread | None = None
 
         self._is_syncing = False
+        self._is_aplicares_syncing = False
+        self._is_satusehat_syncing = False
         self._paused = False
         self._stop_requested = False
         self._manual_requested = False
         self._last_scheduled_tick: datetime | None = None
+        self._last_aplicares_tick: datetime | None = None
+        self._last_ss_fast_tick: datetime | None = None
+        self._last_ss_batch_tick: datetime | None = None
         self._last_daily_reset_date: date | None = None
 
         self._status = "Nonaktif"
@@ -74,6 +86,10 @@ class SyncRunner:
         self._db_message = "Belum dicek"
         self._last_summary: SyncSummary | None = None
         self._last_cycle_at: datetime | None = None
+        self._last_aplicares_summary: AplicaresSyncSummary | None = None
+        self._last_aplicares_at: datetime | None = None
+        self._last_satusehat_summary: SatuSehatSyncSummary | None = None
+        self._last_satusehat_at: datetime | None = None
         self._sync_notes: dict[str, str] = {}
         self._logs: deque[dict[str, Any]] = deque(
             maxlen=max(1, int(config.ui.max_log_lines))
@@ -85,6 +101,24 @@ class SyncRunner:
         self._repo = MobileJknRepository(self._db)
         self._client = MobileJknClient(config.bpjs)
         self._engine = MobileJknSyncEngine(self._repo, self._client)
+        self._aplicares_client: AplicaresClient | None = AplicaresClient(config.aplicares)
+        self._aplicares_engine: AplicaresSyncEngine | None = AplicaresSyncEngine(
+            self._repo,
+            self._aplicares_client,
+            kode_ppk=config.aplicares.kode_ppk,
+            update_local_table=config.aplicares.update_local_table,
+            availability_mode=config.aplicares.availability_mode,
+        )
+        # Isolated DB manager + HTTP client so Satu Sehat never blocks MJKN ticks or locks.
+        self._ss_db: DatabaseManager | None = DatabaseManager(config.database)
+        self._ss_repo: SatuSehatRepository | None = SatuSehatRepository(self._ss_db)
+        self._ss_client: SatuSehatClient | None = SatuSehatClient(config.satusehat)
+        self._ss_engine: SatuSehatSyncEngine | None = SatuSehatSyncEngine(
+            self._ss_repo,
+            self._ss_client,
+            organization_id=config.satusehat.organization_id,
+            max_workers=config.satusehat.max_workers,
+        )
 
     @property
     def config(self) -> AppConfig:
@@ -98,7 +132,6 @@ class SyncRunner:
 
     def _bump_state_locked(self) -> None:
         self._state_seq += 1
-        self._state_cv.notify_all()
 
     def record_sync_event(self, event: SyncEvent) -> None:
         """Append a SyncEvent to the in-memory log buffer, stdout logger, and sync notes."""
@@ -216,6 +249,109 @@ class SyncRunner:
                 self._status = "Dijeda" if self._paused else "Aktif"
                 self._bump_state_locked()
 
+    def run_aplicares_cycle(self) -> AplicaresSyncSummary | None:
+        """Execute one Aplicares bed availability sync cycle if not already running."""
+        with self._lock:
+            if self._is_aplicares_syncing:
+                skip_event = SyncEvent(
+                    level="warning",
+                    message="Sinkronisasi Aplicares masih berjalan, trigger dilewati.",
+                    timestamp=self._now_provider(),
+                    category="aplicares",
+                )
+            else:
+                self._is_aplicares_syncing = True
+                engine = self._aplicares_engine
+                self._bump_state_locked()
+                skip_event = None
+
+        if skip_event is not None:
+            self.record_sync_event(skip_event)
+            return None
+
+        try:
+            if engine is None:
+                raise RuntimeError("Aplicares engine belum siap")
+            summary = engine.run_sync(on_event=self.record_sync_event)
+            with self._lock:
+                self._last_aplicares_summary = summary
+                self._last_aplicares_at = self._now_provider()
+                self._bump_state_locked()
+            return summary
+        except Exception as exc:
+            self.record_sync_event(
+                SyncEvent(
+                    level="error",
+                    message=f"Gagal menjalankan siklus Aplicares: {exc}",
+                    timestamp=self._now_provider(),
+                    category="aplicares",
+                )
+            )
+            return None
+        finally:
+            with self._lock:
+                self._is_aplicares_syncing = False
+                self._bump_state_locked()
+
+    def run_satusehat_cycle(
+        self,
+        *,
+        fast_only: bool = False,
+        tanggal1: date | None = None,
+        tanggal2: date | None = None,
+    ) -> SatuSehatSyncSummary | None:
+        """Execute one isolated Satu Sehat FHIR sync cycle if not already running."""
+        with self._ss_lock:
+            with self._lock:
+                if self._is_satusehat_syncing:
+                    skip_event = SyncEvent(
+                        level="warning",
+                        message="Sinkronisasi Satu Sehat masih berjalan, trigger dilewati.",
+                        timestamp=self._now_provider(),
+                        category="satusehat",
+                    )
+                    engine = None
+                else:
+                    self._is_satusehat_syncing = True
+                    engine = self._ss_engine
+                    t1 = tanggal1 or self._tanggal1
+                    t2 = tanggal2 or self._tanggal2
+                    self._bump_state_locked()
+                    skip_event = None
+
+            if skip_event is not None:
+                self.record_sync_event(skip_event)
+                return None
+
+            try:
+                if engine is None:
+                    raise RuntimeError("Satu Sehat engine belum siap")
+                summary = engine.run_cycle(
+                    t1,
+                    t2,
+                    fast_only=fast_only,
+                    on_event=self.record_sync_event,
+                )
+                with self._lock:
+                    self._last_satusehat_summary = summary
+                    self._last_satusehat_at = self._now_provider()
+                    self._bump_state_locked()
+                return summary
+            except Exception as exc:
+                self.record_sync_event(
+                    SyncEvent(
+                        level="error",
+                        message=f"Gagal menjalankan siklus Satu Sehat: {exc}",
+                        timestamp=self._now_provider(),
+                        category="satusehat",
+                    )
+                )
+                return None
+            finally:
+                with self._lock:
+                    self._is_satusehat_syncing = False
+                    self._bump_state_locked()
+
     def trigger_manual_sync(self) -> bool:
         """Request an immediate sync cycle unless already syncing. Returns True if queued."""
         with self._lock:
@@ -257,38 +393,53 @@ class SyncRunner:
             return dict(self._sync_notes)
 
     def start(self) -> None:
-        """Start the background scheduler thread if not already running."""
+        """Start background scheduler threads (MJKN/Aplicares + isolated Satu Sehat if enabled)."""
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._stop_requested = False
-            self._wake_event.clear()
-            self._thread = threading.Thread(
-                target=self._run_loop,
-                name="mobilejkn-sync-runner",
-                daemon=True,
-            )
-            self._thread.start()
+            if self._thread is None or not self._thread.is_alive():
+                self._stop_requested = False
+                self._wake_event.clear()
+                self._thread = threading.Thread(
+                    target=self._run_loop,
+                    name="mobilejkn-sync-runner",
+                    daemon=True,
+                )
+                self._thread.start()
+
+            if self._config.satusehat.enabled and (
+                self._ss_thread is None or not self._ss_thread.is_alive()
+            ):
+                self._stop_requested = False
+                self._ss_wake_event.clear()
+                self._ss_thread = threading.Thread(
+                    target=self._run_satusehat_loop,
+                    name="satusehat-sync-runner",
+                    daemon=True,
+                )
+                self._ss_thread.start()
 
     def stop(self, timeout_seconds: float = 10.0) -> bool:
-        """Request graceful stop and wait up to ``timeout_seconds`` for thread exit."""
+        """Request graceful stop and wait up to ``timeout_seconds`` for threads to exit."""
         with self._lock:
             self._stop_requested = True
             thread = self._thread
+            ss_thread = self._ss_thread
             self._bump_state_locked()
         self._wake_event.set()
+        self._ss_wake_event.set()
 
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=max(0.0, timeout_seconds))
-            alive = thread.is_alive()
-        else:
-            alive = False
+        alive = False
+        for th in (thread, ss_thread):
+            if th is not None and th.is_alive():
+                th.join(timeout=max(0.0, timeout_seconds))
+                if th.is_alive():
+                    alive = True
 
         if not alive:
             self.close_resources()
             with self._lock:
                 self._status = "Nonaktif"
                 self._thread = None
+                self._ss_thread = None
                 self._bump_state_locked()
         return not alive
 
@@ -305,11 +456,20 @@ class SyncRunner:
         with self._lock:
             db = self._db
             client = self._client
+            aplicares_client = self._aplicares_client
+            ss_db = self._ss_db
+            ss_client = self._ss_client
             self._db = None
             self._client = None
+            self._aplicares_client = None
             self._repo = None
             self._engine = None
-        for obj in (db, client):
+            self._aplicares_engine = None
+            self._ss_db = None
+            self._ss_repo = None
+            self._ss_client = None
+            self._ss_engine = None
+        for obj in (db, client, aplicares_client, ss_db, ss_client):
             if obj is not None:
                 with suppress(Exception):
                     obj.close()
@@ -318,10 +478,24 @@ class SyncRunner:
         """Return a thread-safe status snapshot for REST and SSE responses."""
         with self._lock:
             summary_dict = asdict(self._last_summary) if self._last_summary is not None else None
+            aplicares_dict = (
+                asdict(self._last_aplicares_summary)
+                if self._last_aplicares_summary is not None
+                else None
+            )
+            satusehat_dict = (
+                asdict(self._last_satusehat_summary)
+                if self._last_satusehat_summary is not None
+                else None
+            )
             return {
                 "status": self._status,
                 "paused": self._paused,
                 "is_syncing": self._is_syncing,
+                "is_aplicares_syncing": self._is_aplicares_syncing,
+                "is_satusehat_syncing": self._is_satusehat_syncing,
+                "aplicares_enabled": self._config.aplicares.enabled,
+                "satusehat_enabled": self._config.satusehat.enabled,
                 "countdown_seconds": self._countdown_seconds,
                 "tanggal1": self._tanggal1.isoformat(),
                 "tanggal2": self._tanggal2.isoformat(),
@@ -334,6 +508,18 @@ class SyncRunner:
                     else None
                 ),
                 "last_summary": summary_dict,
+                "last_aplicares_at": (
+                    self._last_aplicares_at.isoformat(timespec="seconds")
+                    if self._last_aplicares_at is not None
+                    else None
+                ),
+                "last_aplicares_summary": aplicares_dict,
+                "last_satusehat_at": (
+                    self._last_satusehat_at.isoformat(timespec="seconds")
+                    if self._last_satusehat_at is not None
+                    else None
+                ),
+                "last_satusehat_summary": satusehat_dict,
                 "state_seq": self._state_seq,
                 "log_seq": self._log_seq,
                 "log_count": len(self._logs),
@@ -345,14 +531,6 @@ class SyncRunner:
             if after_seq <= 0:
                 return list(self._logs)
             return [item for item in self._logs if item["seq"] > after_seq]
-
-    def wait_for_update(self, last_state_seq: int, timeout: float = 1.0) -> bool:
-        """Block until ``state_seq`` advances beyond ``last_state_seq`` or timeout expires."""
-        with self._state_cv:
-            if self._state_seq != last_state_seq or self._stop_requested:
-                return True
-            self._state_cv.wait(timeout=timeout)
-            return self._state_seq != last_state_seq
 
     def _run_loop(self) -> None:
         with self._lock:
@@ -383,6 +561,7 @@ class SyncRunner:
                     self._manual_requested = False
                     paused = self._paused
                     sync_cfg = self._config.sync
+                    aplicares_cfg = self._config.aplicares
 
                 now = self._now_provider()
                 next_sec = seconds_until_next_sync(now, sync_cfg)
@@ -417,6 +596,18 @@ class SyncRunner:
                         self._last_scheduled_tick = tick_sec
                         self.run_single_cycle()
 
+                if aplicares_cfg.enabled and not paused:
+                    ap_sync_cfg = SyncConfig(
+                        interval_minutes=aplicares_cfg.sync_interval_minutes,
+                        trigger_second=sync_cfg.trigger_second,
+                        daily_reset_time=sync_cfg.daily_reset_time,
+                    )
+                    if should_trigger_sync(now, ap_sync_cfg):
+                        ap_tick = now.replace(microsecond=0)
+                        if self._last_aplicares_tick != ap_tick:
+                            self._last_aplicares_tick = ap_tick
+                            self.run_aplicares_cycle()
+
                 wait_seconds = max(0.05, 1.0 - (now.microsecond / 1_000_000.0))
                 self._wake_event.wait(timeout=wait_seconds)
                 with self._lock:
@@ -428,3 +619,39 @@ class SyncRunner:
             with self._lock:
                 self._status = "Nonaktif"
                 self._bump_state_locked()
+
+    def _run_satusehat_loop(self) -> None:
+        while True:
+            with self._lock:
+                if self._stop_requested:
+                    break
+                paused = self._paused
+                sync_cfg = self._config.sync
+                ss_cfg = self._config.satusehat
+
+            now = self._now_provider()
+            if ss_cfg.enabled and not paused:
+                tick_sec = now.replace(microsecond=0)
+                batch_cfg = SyncConfig(
+                    interval_minutes=ss_cfg.batch_interval_minutes,
+                    trigger_second=sync_cfg.trigger_second,
+                    daily_reset_time=sync_cfg.daily_reset_time,
+                )
+                fast_cfg = SyncConfig(
+                    interval_minutes=ss_cfg.fast_interval_minutes,
+                    trigger_second=sync_cfg.trigger_second,
+                    daily_reset_time=sync_cfg.daily_reset_time,
+                )
+                if should_trigger_sync(now, batch_cfg) and self._last_ss_batch_tick != tick_sec:
+                    self._last_ss_batch_tick = tick_sec
+                    self.run_satusehat_cycle(fast_only=False)
+                elif should_trigger_sync(now, fast_cfg) and self._last_ss_fast_tick != tick_sec:
+                    self._last_ss_fast_tick = tick_sec
+                    self.run_satusehat_cycle(fast_only=True)
+
+            wait_seconds = max(0.05, 1.0 - (now.microsecond / 1_000_000.0))
+            self._ss_wake_event.wait(timeout=wait_seconds)
+            with self._lock:
+                self._ss_wake_event.clear()
+                if self._stop_requested:
+                    break

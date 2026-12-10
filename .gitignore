@@ -195,4 +195,5 @@ config.local.json
 # Desktop binaries & third-party catalog reference dumps
 *.exe
 KatalogWSBPJSKesehatanTrustMark.html
+referensi/
 /tests

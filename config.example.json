@@ -2,7 +2,7 @@
   "database": {
     "host": "localhost",
     "port": 3306,
-    "database": "database_nam",
+    "database": "database_name",
     "user": "user_name",
     "password": "",
     "connect_timeout": 10
@@ -14,6 +14,32 @@
     "user_key": "",
     "timeout_seconds": 15,
     "verify_ssl": false
+  },
+  "aplicares": {
+    "enabled": false,
+    "base_url": "https://new-api.bpjs-kesehatan.go.id/aplicaresws",
+    "kode_ppk": "",
+    "cons_id": "",
+    "secret_key": "",
+    "user_key": "",
+    "timeout_seconds": 15,
+    "verify_ssl": false,
+    "sync_interval_minutes": 60,
+    "update_local_table": true,
+    "availability_mode": "khanza_service"
+  },
+  "satusehat": {
+    "enabled": false,
+    "auth_url": "https://api-satusehat-stg.dto.kemkes.go.id/oauth2/v1",
+    "fhir_url": "https://api-satusehat-stg.dto.kemkes.go.id/fhir-r4/v1",
+    "organization_id": "",
+    "client_id": "",
+    "client_secret": "",
+    "timeout_seconds": 15,
+    "verify_ssl": true,
+    "fast_interval_minutes": 4,
+    "batch_interval_minutes": 240,
+    "max_workers": 4
   },
   "sync": {
     "interval_minutes": 5,

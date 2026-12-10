@@ -1,310 +1,543 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="id" data-type="software" data-radius="sharp">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Khanza HMS - Service Mobile JKN</title>
-  <link rel="stylesheet" href="/styles.css">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <title>Khanza HMS — Mobile JKN Bridge</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css?v=0.3.0">
+  <script defer src="https://cdn.jsdelivr.net/npm/gsap@3.13.0/dist/gsap.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/gsap@3.13.0/dist/ScrollTrigger.min.js"></script>
+  <script defer src="/app.js?v=0.3.0"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Lewati ke konten utama</a>
+
   <div class="layout">
-    <aside class="sidebar">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="Navigasi utama">
       <div class="brand">
-        <h1>Mobile JKN</h1>
-        <p>Khanza HMS Bridge Service</p>
+        <div class="brand-lockup">
+          <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" rx="3" stroke="currentColor" stroke-width="1.75"/>
+            <path d="M6.5 12H9.5L11 8.5L13 15.5L14.5 12H17.5" stroke="#2dd4bf" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter"/>
+          </svg>
+          <div>
+            <h1>Mobile JKN</h1>
+            <p>Khanza HMS Bridge</p>
+          </div>
+        </div>
       </div>
-      <nav class="nav-list">
-        <button class="nav-btn active" data-page="monitor">Monitor Sync</button>
-        <button class="nav-btn" data-page="data">Data Antrean</button>
-        <button class="nav-btn" data-page="bpjs">Server BPJS</button>
-        <button class="nav-btn" data-page="diagnostics">Diagnostik &amp; Config</button>
+
+      <nav class="nav-list" aria-label="Halaman aplikasi">
+        <button class="nav-btn active" data-page="monitor" aria-current="page">
+          <span class="nav-index">01</span>
+          <span>Monitor Sync</span>
+        </button>
+        <button class="nav-btn" data-page="data">
+          <span class="nav-index">02</span>
+          <span>Data Antrean</span>
+        </button>
+        <button class="nav-btn" data-page="bpjs">
+          <span class="nav-index">03</span>
+          <span>Server BPJS</span>
+        </button>
+        <button class="nav-btn" data-page="aplicares">
+          <span class="nav-index">04</span>
+          <span>Aplicares Bed</span>
+        </button>
+        <button class="nav-btn" data-page="satusehat">
+          <span class="nav-index">05</span>
+          <span>Satu Sehat</span>
+        </button>
+        <button class="nav-btn" data-page="diagnostics">
+          <span class="nav-index">06</span>
+          <span>Diagnostik &amp; Config</span>
+        </button>
       </nav>
-      <div class="sidebar-footer">BPJS Antrean RS v2 • Docker Mode</div>
+
+      <div class="sidebar-footer">
+        <span class="sidebar-meta">BPJS Antrean RS v2</span>
+        <span class="sidebar-meta-sub">Headless Worker • :5105</span>
+      </div>
     </aside>
 
     <div class="workspace">
-      <header class="header">
-        <h2 id="page-title">Monitor Sync</h2>
-        <div class="pills">
+      <header id="app-header" class="header">
+        <div class="header-left">
+          <button id="menu-toggle-btn" class="btn btn-icon mobile-only" type="button" aria-label="Buka menu navigasi" aria-expanded="false" aria-controls="sidebar">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M3 5H17M3 10H17M3 15H17" stroke="currentColor" stroke-width="1.75" stroke-linecap="square"/>
+            </svg>
+          </button>
+          <h2 id="page-title">Monitor Sync</h2>
+        </div>
+
+        <div class="pills" aria-live="polite">
           <span id="pill-env" class="pill pill-neutral">DEV</span>
           <span id="pill-db" class="pill pill-neutral">DB: Belum Dicek</span>
           <span id="pill-worker" class="pill pill-neutral">Worker: Nonaktif</span>
-          <span id="pill-countdown" class="pill pill-neutral">Siklus Berikutnya: --:--</span>
+          <span id="pill-countdown" class="pill pill-neutral mono">Siklus Berikutnya: --:--</span>
         </div>
+
+        <div id="scroll-progress-bar" class="scroll-progress-bar" aria-hidden="true"></div>
       </header>
 
-      <main class="content">
-        <!-- MONITOR PAGE -->
-        <section id="page-monitor" class="page active">
-          <div class="card toolbar">
-            <label>Tanggal 1 <input type="date" id="mon-tgl1"></label>
-            <label>Tanggal 2 <input type="date" id="mon-tgl2"></label>
-            <button id="mon-today-btn" class="btn">Hari Ini</button>
-            <div class="spacer"></div>
-            <button id="mon-run-btn" class="btn btn-primary">Jalankan Sekarang</button>
-            <button id="mon-pause-btn" class="btn">Pause</button>
-          </div>
-
-          <div class="metrics-grid">
-            <div class="metric-card" data-level="ALL" title="Klik untuk tampilkan semua log">
-              <div class="metric-title">Diproses</div>
-              <div id="metric-processed" class="metric-value">0</div>
-              <div class="metric-sub">Total antrean diperiksa</div>
-            </div>
-            <div class="metric-card" data-level="SUCCESS" title="Klik untuk filter log SUCCESS">
-              <div class="metric-title">Sukses</div>
-              <div id="metric-succeeded" class="metric-value">0</div>
-              <div class="metric-sub">Task / API berhasil dikirim</div>
-            </div>
-            <div class="metric-card" id="card-failed" data-level="ERROR" title="Klik untuk filter log ERROR">
-              <div class="metric-title">Gagal</div>
-              <div id="metric-failed" class="metric-value">0</div>
-              <div class="metric-sub">Perlu dicek atau retry</div>
-            </div>
-            <div class="metric-card" data-level="WARN" title="Klik untuk filter log WARN">
-              <div class="metric-title">Batal</div>
-              <div id="metric-cancelled" class="metric-value">0</div>
-              <div class="metric-sub">Antrean dibatalkan ke BPJS</div>
-            </div>
-          </div>
-
-          <div id="cycle-banner" class="card banner">
-            Menunggu siklus sinkronisasi pertama — klik 'Jalankan Sekarang' untuk sync manual.
-          </div>
-
-          <div class="filter-row">
-            <label>Level:
-              <select id="log-level-filter">
-                <option value="ALL">ALL</option>
-                <option value="INFO">INFO</option>
-                <option value="SUCCESS">SUCCESS</option>
-                <option value="WARN">WARN</option>
-                <option value="ERROR">ERROR</option>
-              </select>
-            </label>
-            <button id="log-errors-only-btn" class="btn btn-toggle">Hanya Error</button>
-            <input type="search" id="log-search-input" class="grow" placeholder="Filter teks log (mis. kodebooking / No. Rawat)...">
-            <label class="inline-check"><input type="checkbox" id="log-autoscroll" checked> Auto-scroll</label>
-            <span id="log-count-label" class="hint">0 log</span>
-            <button id="log-clear-btn" class="btn">Bersihkan Log</button>
-            <button id="log-export-btn" class="btn">Export Log (.txt)</button>
-          </div>
-
-          <div id="log-viewer" class="card log-viewer"></div>
-        </section>
-
-        <!-- DATA ANTREAN PAGE -->
-        <section id="page-data" class="page">
-          <div class="card toolbar">
-            <label>Tanggal 1 <input type="date" id="data-tgl1"></label>
-            <label>Tanggal 2 <input type="date" id="data-tgl2"></label>
-            <button id="data-today-btn" class="btn">Hari Ini</button>
-            <button id="data-load-btn" class="btn btn-primary">Muat Data</button>
-            <button id="data-inspect-btn" class="btn">Deteksi Layanan</button>
-            <div class="spacer"></div>
-            <span id="data-status-label" class="hint">Klik 'Muat Data' untuk menampilkan antrean dari database.</span>
-          </div>
-
-          <div class="filter-row">
-            <input type="search" id="data-search-input" class="grow" placeholder="Cari nama pasien, No. RM, No. Rawat, booking, poli, atau dokter...">
-            <select id="data-poli-filter"><option value="">Semua Poli</option></select>
-            <select id="data-dokter-filter"><option value="">Semua Dokter</option></select>
-            <select id="data-status-filter">
-              <option value="ALL">Semua Status</option>
-              <option value="Terlayani (Task Macet)">Terlayani, Task Macet</option>
-              <option value="Belum Dilayani (Potensi Batal)">Belum Dilayani (Potensi Batal)</option>
-              <option value="Klaim Sudah (Tanpa Jejak)">Klaim Sudah (Tanpa Jejak)</option>
-              <option value="Batal RS (Belum T99)">Batal RS (Belum T99)</option>
-              <option value="INCOMPLETE">Belum Lengkap (T1-T5)</option>
-              <option value="POLI_DONE">Selesai Poli (T5)</option>
-              <option value="FARMASI">Ada Farmasi (T6/T7)</option>
-              <option value="BATAL">Batal (T99 / Belum Kirim)</option>
-            </select>
-            <button id="data-reset-filter-btn" class="btn">Reset Filter</button>
-          </div>
-
-          <div class="hint legend">
-            Keterangan Task: T1 Tunggu Admisi • T2 Selesai Admisi • T3 Tunggu Poli • T4 Layanan Poli • T5 Selesai Poli • T6 Validasi Farmasi • T7 Serah Obat • T99 Batal
-          </div>
-
-          <div class="tabs">
-            <button class="tab-btn active" data-tab="checkin" id="tab-btn-checkin">Mobile JKN Check-in (0)</button>
-            <button class="tab-btn" data-tab="cancel" id="tab-btn-cancel">Antrean Batal (0)</button>
-            <button class="tab-btn" data-tab="onsite" id="tab-btn-onsite">Onsite / Non-JKN (0)</button>
-          </div>
-
-          <div class="card table-wrap">
-            <table id="queue-table">
-              <thead id="queue-thead"></thead>
-              <tbody id="queue-tbody"></tbody>
-            </table>
-          </div>
-
-          <div id="inspector-card" class="card inspector hidden">
-            <div class="inspector-header">
-              <div id="inspector-summary" class="grow"></div>
-              <button id="btn-open-check-bpjs" class="btn">Cek Task BPJS</button>
-              <button id="btn-open-manual-send" class="btn btn-primary">Kirim Manual Task</button>
-              <button id="btn-close-inspector" class="btn">Tutup Detail</button>
-            </div>
-            <div class="table-wrap small-table">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Waktu</th>
-                    <th>Layanan</th>
-                    <th>Sumber Tabel</th>
-                    <th>Detail</th>
-                    <th>Task Hint</th>
-                  </tr>
-                </thead>
-                <tbody id="timeline-tbody"></tbody>
-              </table>
-            </div>
-            <div id="inspector-warnings" class="hint"></div>
-          </div>
-        </section>
-
-        <!-- SERVER BPJS PAGE (4.1.12-16 & 4.1.3) -->
-        <section id="page-bpjs" class="page">
-          <div class="tabs">
-            <button class="bpjs-tab-btn tab-btn active" data-bpjs-tab="dashboard">Dashboard Waktu Tunggu</button>
-            <button class="bpjs-tab-btn tab-btn" data-bpjs-tab="pendaftaran">Data Pendaftaran BPJS</button>
-            <button class="bpjs-tab-btn tab-btn" data-bpjs-tab="jadwal">Jadwal Dokter HFIS</button>
-          </div>
-
-          <div id="bpjs-panel-dashboard" class="bpjs-panel">
+      <main id="main-content" class="content" tabindex="-1">
+        <div class="content-inner">
+          <!-- MONITOR PAGE -->
+          <section id="page-monitor" class="page active" aria-label="Monitor Sinkronisasi">
             <div class="card toolbar">
-              <select id="dash-mode">
-                <option value="tanggal">Per Tanggal</option>
-                <option value="bulan">Per Bulan</option>
-              </select>
-              <input type="date" id="dash-tgl">
-              <input type="number" id="dash-bulan" min="1" max="12" style="width:70px" class="hidden" title="Bulan (1-12)">
-              <input type="number" id="dash-tahun" min="2020" max="2100" style="width:85px" class="hidden" title="Tahun">
-              <select id="dash-waktu">
-                <option value="server">Waktu Server BPJS</option>
-                <option value="rs">Waktu RS</option>
-              </select>
-              <button id="dash-load-btn" class="btn btn-primary">Muat Dashboard</button>
+              <div class="field-group">
+                <label for="mon-tgl1">Tanggal 1</label>
+                <input type="date" id="mon-tgl1">
+              </div>
+              <div class="field-group">
+                <label for="mon-tgl2">Tanggal 2</label>
+                <input type="date" id="mon-tgl2">
+              </div>
+              <button id="mon-today-btn" class="btn" type="button">Hari Ini</button>
               <div class="spacer"></div>
-              <span id="dash-status" class="hint">Pilih tanggal/bulan lalu klik Muat Dashboard.</span>
+              <button id="mon-pause-btn" class="btn" type="button">Pause</button>
+              <button id="mon-run-btn" class="btn btn-primary" type="button">Jalankan Sekarang</button>
             </div>
-            <div class="card table-wrap" style="margin-top:10px">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Tanggal</th><th>Kode Poli</th><th>Nama Poli</th><th>Antrean</th>
-                    <th>T1 (dtk)</th><th>T2 (dtk)</th><th>T3 (dtk)</th><th>T4 (dtk)</th><th>T5 (dtk)</th><th>T6 (dtk)</th>
-                    <th>Avg T1..T6 (dtk)</th>
-                  </tr>
-                </thead>
-                <tbody id="dash-tbody"></tbody>
-              </table>
-            </div>
-          </div>
 
-          <div id="bpjs-panel-pendaftaran" class="bpjs-panel hidden">
-            <div class="card toolbar">
-              <select id="pend-mode">
-                <option value="tanggal">Per Tanggal</option>
-                <option value="aktif">Aktif (Belum Dilayani)</option>
-              </select>
-              <input type="date" id="pend-tgl">
-              <input type="search" id="pend-search" class="grow" placeholder="Filter kodebooking / poli / status...">
-              <button id="pend-load-btn" class="btn btn-primary">Muat Pendaftaran BPJS</button>
-              <span id="pend-status" class="hint">Kroscek antrean di server BPJS vs Khanza.</span>
+            <div class="metrics-grid" role="group" aria-label="Ringkasan siklus terakhir">
+              <button type="button" class="metric-card" data-level="ALL" title="Klik untuk tampilkan semua log">
+                <span class="metric-title">Diproses</span>
+                <span id="metric-processed" class="metric-value mono">0</span>
+                <span class="metric-sub">Total antrean diperiksa</span>
+              </button>
+              <button type="button" class="metric-card metric-ok" data-level="SUCCESS" title="Klik untuk filter log SUCCESS">
+                <span class="metric-title">Sukses</span>
+                <span id="metric-succeeded" class="metric-value mono">0</span>
+                <span class="metric-sub">Task / API terkirim</span>
+              </button>
+              <button type="button" class="metric-card metric-err" id="card-failed" data-level="ERROR" title="Klik untuk filter log ERROR">
+                <span class="metric-title">Gagal</span>
+                <span id="metric-failed" class="metric-value mono">0</span>
+                <span class="metric-sub">Perlu cek atau retry</span>
+              </button>
+              <button type="button" class="metric-card metric-warn" data-level="WARN" title="Klik untuk filter log WARN">
+                <span class="metric-title">Batal</span>
+                <span id="metric-cancelled" class="metric-value mono">0</span>
+                <span class="metric-sub">Antrean dibatalkan</span>
+              </button>
             </div>
-            <div class="card table-wrap" style="margin-top:10px">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Kode Booking</th><th>Tanggal</th><th>Poli</th><th>Kode Dokter</th><th>No. Antrean</th>
-                    <th>No. RM</th><th>Sumber</th><th>Status BPJS</th><th>Kroscek Khanza</th><th>No. Rawat Lokal</th>
-                  </tr>
-                </thead>
-                <tbody id="pend-tbody"></tbody>
-              </table>
-            </div>
-          </div>
 
-          <div id="bpjs-panel-jadwal" class="bpjs-panel hidden">
+            <div id="cycle-banner" class="card banner">
+              Menunggu siklus sinkronisasi pertama — klik 'Jalankan Sekarang' untuk sync manual.
+            </div>
+
+            <div class="card console-shell">
+              <div class="filter-row console-bar">
+                <div class="field-group">
+                  <label for="log-level-filter">Level</label>
+                  <select id="log-level-filter">
+                    <option value="ALL">ALL</option>
+                    <option value="INFO">INFO</option>
+                    <option value="SUCCESS">SUCCESS</option>
+                    <option value="WARN">WARN</option>
+                    <option value="ERROR">ERROR</option>
+                  </select>
+                </div>
+                <button id="log-errors-only-btn" class="btn btn-toggle" type="button">Hanya Error</button>
+                <input type="search" id="log-search-input" class="grow" aria-label="Filter teks log" placeholder="Filter log (kodebooking, No. Rawat, pesan)...">
+                <label class="inline-check"><input type="checkbox" id="log-autoscroll" checked> Auto-scroll</label>
+                <span id="log-count-label" class="hint mono">0 log</span>
+                <button id="log-clear-btn" class="btn" type="button">Bersihkan</button>
+                <button id="log-export-btn" class="btn" type="button">Export .txt</button>
+              </div>
+              <div id="log-viewer" class="log-viewer" role="log" aria-live="polite"></div>
+            </div>
+          </section>
+
+          <!-- DATA ANTREAN PAGE -->
+          <section id="page-data" class="page" aria-label="Data Antrean dan Kroscek">
             <div class="card toolbar">
-              <label>Kode Poli BPJS <input type="text" id="jad-poli" placeholder="mis. ANA / INT" style="width:120px"></label>
-              <label>Tanggal <input type="date" id="jad-tgl"></label>
-              <button id="jad-load-btn" class="btn btn-primary">Cek Jadwal HFIS</button>
+              <div class="field-group">
+                <label for="data-tgl1">Tanggal 1</label>
+                <input type="date" id="data-tgl1">
+              </div>
+              <div class="field-group">
+                <label for="data-tgl2">Tanggal 2</label>
+                <input type="date" id="data-tgl2">
+              </div>
+              <button id="data-today-btn" class="btn" type="button">Hari Ini</button>
+              <button id="data-load-btn" class="btn btn-primary" type="button">Muat Data</button>
+              <button id="data-inspect-btn" class="btn" type="button">Deteksi Layanan</button>
               <div class="spacer"></div>
-              <span id="jad-status" class="hint">Bandingkan jadwal HFIS BPJS dengan jadwal Khanza.</span>
+              <span id="data-status-label" class="hint">Klik 'Muat Data' untuk menampilkan antrean dari database.</span>
             </div>
-            <div class="card table-wrap" style="margin-top:10px">
+
+            <div class="filter-row">
+              <input type="search" id="data-search-input" class="grow" aria-label="Cari data antrean" placeholder="Cari pasien, No. RM, No. Rawat, booking, poli, dokter...">
+              <select id="data-poli-filter" aria-label="Filter poliklinik"><option value="">Semua Poli</option></select>
+              <select id="data-dokter-filter" aria-label="Filter dokter"><option value="">Semua Dokter</option></select>
+              <select id="data-status-filter" aria-label="Filter status kroscek">
+                <option value="ALL">Semua Status</option>
+                <option value="Terlayani (Task Macet)">Terlayani, Task Macet</option>
+                <option value="Belum Dilayani (Potensi Batal)">Belum Dilayani (Potensi Batal)</option>
+                <option value="Klaim Sudah (Tanpa Jejak)">Klaim Sudah (Tanpa Jejak)</option>
+                <option value="Batal RS (Belum T99)">Batal RS (Belum T99)</option>
+                <option value="INCOMPLETE">Belum Lengkap (T1-T5)</option>
+                <option value="POLI_DONE">Selesai Poli (T5)</option>
+                <option value="FARMASI">Ada Farmasi (T6/T7)</option>
+                <option value="BATAL">Batal (T99 / Belum Kirim)</option>
+              </select>
+              <button id="data-reset-filter-btn" class="btn" type="button">Reset Filter</button>
+            </div>
+
+            <div class="legend" aria-label="Keterangan Task ID">
+              <span class="legend-chip"><b>T1</b> Tunggu Admisi</span>
+              <span class="legend-chip"><b>T2</b> Selesai Admisi</span>
+              <span class="legend-chip"><b>T3</b> Tunggu Poli</span>
+              <span class="legend-chip"><b>T4</b> Layanan Poli</span>
+              <span class="legend-chip"><b>T5</b> Selesai Poli</span>
+              <span class="legend-chip"><b>T6</b> Validasi Farmasi</span>
+              <span class="legend-chip"><b>T7</b> Serah Obat</span>
+              <span class="legend-chip"><b>T99</b> Batal</span>
+            </div>
+
+            <div class="tabs-shell">
+              <div class="tabs" role="tablist" aria-label="Jenis antrean">
+                <button class="tab-btn active" role="tab" aria-selected="true" data-tab="checkin" id="tab-btn-checkin" type="button">Mobile JKN Check-in (0)</button>
+                <button class="tab-btn" role="tab" aria-selected="false" data-tab="cancel" id="tab-btn-cancel" type="button">Antrean Batal (0)</button>
+                <button class="tab-btn" role="tab" aria-selected="false" data-tab="onsite" id="tab-btn-onsite" type="button">Onsite / Non-JKN (0)</button>
+              </div>
+
+              <div class="card table-wrap">
+                <table id="queue-table">
+                  <thead id="queue-thead"></thead>
+                  <tbody id="queue-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="inspector-card" class="card inspector hidden">
+              <div class="inspector-header">
+                <div id="inspector-summary" class="grow"></div>
+                <button id="btn-open-check-bpjs" class="btn" type="button">Cek Task BPJS</button>
+                <button id="btn-open-manual-send" class="btn btn-primary" type="button">Kirim Manual Task</button>
+                <button id="btn-close-inspector" class="btn" type="button">Tutup Detail</button>
+              </div>
+              <div class="table-wrap small-table">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Waktu</th>
+                      <th>Layanan</th>
+                      <th>Sumber Tabel</th>
+                      <th>Detail</th>
+                      <th>Task Hint</th>
+                    </tr>
+                  </thead>
+                  <tbody id="timeline-tbody"></tbody>
+                </table>
+              </div>
+              <div id="inspector-warnings" class="hint"></div>
+            </div>
+          </section>
+
+          <!-- SERVER BPJS PAGE -->
+          <section id="page-bpjs" class="page" aria-label="Panel Server BPJS">
+            <div class="tabs" role="tablist" aria-label="Menu Server BPJS">
+              <button class="bpjs-tab-btn tab-btn active" role="tab" aria-selected="true" data-bpjs-tab="dashboard" type="button">Dashboard Waktu Tunggu</button>
+              <button class="bpjs-tab-btn tab-btn" role="tab" aria-selected="false" data-bpjs-tab="pendaftaran" type="button">Data Pendaftaran BPJS</button>
+              <button class="bpjs-tab-btn tab-btn" role="tab" aria-selected="false" data-bpjs-tab="jadwal" type="button">Jadwal Dokter HFIS</button>
+            </div>
+
+            <div id="bpjs-panel-dashboard" class="bpjs-panel">
+              <div class="card toolbar">
+                <select id="dash-mode" aria-label="Mode periode dashboard">
+                  <option value="tanggal">Per Tanggal</option>
+                  <option value="bulan">Per Bulan</option>
+                </select>
+                <input type="date" id="dash-tgl" aria-label="Tanggal dashboard">
+                <input type="number" id="dash-bulan" min="1" max="12" style="width:74px" class="hidden" aria-label="Bulan" title="Bulan (1-12)">
+                <input type="number" id="dash-tahun" min="2020" max="2100" style="width:88px" class="hidden" aria-label="Tahun" title="Tahun">
+                <select id="dash-waktu" aria-label="Acuan waktu">
+                  <option value="server">Waktu Server BPJS</option>
+                  <option value="rs">Waktu RS</option>
+                </select>
+                <button id="dash-load-btn" class="btn btn-primary" type="button">Muat Dashboard</button>
+                <div class="spacer"></div>
+                <span id="dash-status" class="hint">Pilih tanggal/bulan lalu klik Muat Dashboard.</span>
+              </div>
+              <div class="card table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Tanggal</th><th>Kode Poli</th><th>Nama Poli</th><th>Antrean</th>
+                      <th>T1 (dtk)</th><th>T2 (dtk)</th><th>T3 (dtk)</th><th>T4 (dtk)</th><th>T5 (dtk)</th><th>T6 (dtk)</th>
+                      <th>Avg T1..T6 (dtk)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dash-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="bpjs-panel-pendaftaran" class="bpjs-panel hidden">
+              <div class="card toolbar">
+                <select id="pend-mode" aria-label="Mode pendaftaran BPJS">
+                  <option value="tanggal">Per Tanggal</option>
+                  <option value="aktif">Aktif (Belum Dilayani)</option>
+                </select>
+                <input type="date" id="pend-tgl" aria-label="Tanggal pendaftaran">
+                <input type="search" id="pend-search" class="grow" aria-label="Filter pendaftaran" placeholder="Filter kodebooking, poli, atau status...">
+                <button id="pend-load-btn" class="btn btn-primary" type="button">Muat Pendaftaran BPJS</button>
+                <span id="pend-status" class="hint">Kroscek antrean di server BPJS vs Khanza.</span>
+              </div>
+              <div class="card table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Kode Booking</th><th>Tanggal</th><th>Poli</th><th>Kode Dokter</th><th>No. Antrean</th>
+                      <th>No. RM</th><th>Sumber</th><th>Status BPJS</th><th>Kroscek Khanza</th><th>No. Rawat Lokal</th>
+                    </tr>
+                  </thead>
+                  <tbody id="pend-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="bpjs-panel-jadwal" class="bpjs-panel hidden">
+              <div class="card toolbar">
+                <div class="field-group">
+                  <label for="jad-poli">Kode Poli BPJS</label>
+                  <input type="text" id="jad-poli" placeholder="mis. ANA / INT" style="width:120px">
+                </div>
+                <div class="field-group">
+                  <label for="jad-tgl">Tanggal</label>
+                  <input type="date" id="jad-tgl">
+                </div>
+                <button id="jad-load-btn" class="btn btn-primary" type="button">Cek Jadwal HFIS</button>
+                <div class="spacer"></div>
+                <span id="jad-status" class="hint">Bandingkan jadwal HFIS BPJS dengan jadwal Khanza.</span>
+              </div>
+              <div class="card table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Kode Dokter</th><th>Nama Dokter</th><th>Hari</th><th>Jadwal HFIS</th>
+                      <th>Kapasitas</th><th>Libur</th><th>Kecocokan Khanza</th>
+                    </tr>
+                  </thead>
+                  <tbody id="jad-tbody"></tbody>
+                </table>
+              </div>
+              <div class="card table-wrap small-table">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Jadwal Lokal Khanza</th><th>Dokter RS</th><th>Kode BPJS</th><th>Poli RS</th>
+                      <th>Jam Mulai</th><th>Jam Selesai</th><th>Kuota</th>
+                    </tr>
+                  </thead>
+                  <tbody id="jad-khanza-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- DIAGNOSTICS & READ-ONLY CONFIG PAGE -->
+          <section id="page-diagnostics" class="page" aria-label="Diagnostik dan Konfigurasi">
+            <div class="card toolbar">
+              <button id="diag-db-btn" class="btn" type="button">Test Koneksi DB</button>
+              <button id="diag-bpjs-btn" class="btn" type="button">Test Koneksi BPJS</button>
+              <button id="diag-aplicares-btn" class="btn" type="button">Test Koneksi Aplicares</button>
+              <button id="diag-satusehat-btn" class="btn" type="button">Test Koneksi Satu Sehat</button>
+              <button id="diag-mapping-btn" class="btn btn-primary" type="button">Cek Mapping DB</button>
+              <div class="spacer"></div>
+              <span id="diag-status-label" class="hint">Konfigurasi dikelola via file mount / ENV Docker (read-only).</span>
+            </div>
+
+            <pre id="diag-detail-box" class="card diag-box hidden"></pre>
+
+            <div class="diag-grid">
+              <div class="card section-box">
+                <h3>Database MySQL (Khanza HMS)</h3>
+                <dl id="cfg-db-list" class="kv-list"></dl>
+              </div>
+              <div class="card section-box">
+                <h3>BPJS Mobile JKN Antrean RS</h3>
+                <dl id="cfg-bpjs-list" class="kv-list"></dl>
+              </div>
+              <div class="card section-box">
+                <h3>BPJS Aplicares (Ketersediaan Kamar)</h3>
+                <dl id="cfg-aplicares-list" class="kv-list"></dl>
+              </div>
+              <div class="card section-box">
+                <h3>Kemenkes Satu Sehat (FHIR R4)</h3>
+                <dl id="cfg-satusehat-list" class="kv-list"></dl>
+              </div>
+              <div class="card section-box">
+                <h3>Jadwal Sinkronisasi &amp; Log</h3>
+                <dl id="cfg-sync-list" class="kv-list"></dl>
+              </div>
+            </div>
+          </section>
+
+          <!-- APLICARES BED AVAILABILITY PAGE -->
+          <section id="page-aplicares" class="page" aria-label="Aplicares Ketersediaan Kamar">
+            <div class="card toolbar">
+              <span id="ap-ppk-pill" class="pill pill-neutral mono">PPK: -</span>
+              <span id="ap-enabled-pill" class="pill pill-neutral">Auto-Sync: Nonaktif</span>
+              <button id="ap-load-btn" class="btn" type="button">Muat Kroscek</button>
+              <button id="ap-ref-btn" class="btn" type="button">Referensi Kelas</button>
+              <button id="ap-create-btn" class="btn" type="button">Tambah Ruangan</button>
+              <div class="spacer"></div>
+              <button id="ap-sync-btn" class="btn btn-primary" type="button">Sync Semua ke BPJS</button>
+            </div>
+
+            <div class="metrics-grid" role="group" aria-label="Ringkasan ketersediaan bed Aplicares">
+              <div class="metric-card">
+                <span class="metric-title">Total Ruang/Kelas</span>
+                <span id="ap-metric-total" class="metric-value mono">0</span>
+                <span class="metric-sub">Mapping RS &amp; server BPJS</span>
+              </div>
+              <div class="metric-card metric-ok">
+                <span class="metric-title">Cocok</span>
+                <span id="ap-metric-cocok" class="metric-value mono">0</span>
+                <span class="metric-sub">Kapasitas &amp; tersedia sama</span>
+              </div>
+              <div class="metric-card metric-warn">
+                <span class="metric-title">Perlu Sync</span>
+                <span id="ap-metric-diff" class="metric-value mono">0</span>
+                <span class="metric-sub">Selisih angka RS vs BPJS</span>
+              </div>
+              <div class="metric-card metric-err">
+                <span class="metric-title">Belum / Hanya BPJS</span>
+                <span id="ap-metric-unmatched" class="metric-value mono">0</span>
+                <span class="metric-sub">Belum ada di salah satu sisi</span>
+              </div>
+            </div>
+
+            <div id="ap-status-banner" class="card banner">
+              Klik 'Muat Kroscek' untuk membandingkan kapasitas &amp; bed kosong Khanza terhadap server BPJS Aplicares.
+            </div>
+
+            <div class="filter-row">
+              <input type="search" id="ap-search" class="grow" aria-label="Cari ruangan Aplicares" placeholder="Cari kode kelas, kode bangsal, nama ruang, atau kelas RS...">
+              <select id="ap-status-filter" aria-label="Filter status kroscek Aplicares">
+                <option value="ALL">Semua Status</option>
+                <option value="Perlu Sync">Perlu Sync</option>
+                <option value="Cocok">Cocok</option>
+                <option value="Belum di BPJS">Belum di BPJS</option>
+                <option value="Hanya di BPJS">Hanya di BPJS</option>
+              </select>
+            </div>
+
+            <div class="card table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Kode Dokter</th><th>Nama Dokter</th><th>Hari</th><th>Jadwal HFIS</th>
-                    <th>Kapasitas</th><th>Libur</th><th>Kecocokan Khanza</th>
+                    <th>Kode Kelas</th>
+                    <th>Kode Ruang</th>
+                    <th>Nama Ruang (RS)</th>
+                    <th>Kelas RS</th>
+                    <th>Kapasitas RS</th>
+                    <th>Tersedia RS</th>
+                    <th>Kapasitas BPJS</th>
+                    <th>Tersedia BPJS</th>
+                    <th>Update BPJS</th>
+                    <th>Status</th>
+                    <th>Aksi</th>
                   </tr>
                 </thead>
-                <tbody id="jad-tbody"></tbody>
+                <tbody id="ap-tbody"></tbody>
               </table>
             </div>
-            <div class="card table-wrap small-table" style="margin-top:10px">
+          </section>
+
+          <!-- SATU SEHAT FHIR R4 PAGE -->
+          <section id="page-satusehat" class="page" aria-label="Kemenkes Satu Sehat FHIR R4">
+            <div class="card toolbar">
+              <span id="ss-env-pill" class="pill pill-neutral mono">STAGING</span>
+              <span id="ss-enabled-pill" class="pill pill-neutral">Auto-Sync: Nonaktif</span>
+              <div class="field-group">
+                <label for="ss-tgl1">Tanggal 1</label>
+                <input type="date" id="ss-tgl1">
+              </div>
+              <div class="field-group">
+                <label for="ss-tgl2">Tanggal 2</label>
+                <input type="date" id="ss-tgl2">
+              </div>
+              <button id="ss-load-btn" class="btn" type="button">Muat Ringkasan</button>
+              <div class="spacer"></div>
+              <button id="ss-fast-btn" class="btn" type="button">Sync Cepat (Encounter Rad)</button>
+              <button id="ss-sync-btn" class="btn btn-primary" type="button">Sync Core Klinis</button>
+            </div>
+
+            <div class="metrics-grid" role="group" aria-label="Ringkasan pengiriman Satu Sehat">
+              <div class="metric-card">
+                <span class="metric-title">Total Data</span>
+                <span id="ss-metric-total" class="metric-value mono">0</span>
+                <span class="metric-sub">Eligible pada rentang tanggal</span>
+              </div>
+              <div class="metric-card metric-ok">
+                <span class="metric-title">Terkirim</span>
+                <span id="ss-metric-sent" class="metric-value mono">0</span>
+                <span class="metric-sub">Sudah punya FHIR ID</span>
+              </div>
+              <div class="metric-card metric-warn">
+                <span class="metric-title">Pending</span>
+                <span id="ss-metric-pending" class="metric-value mono">0</span>
+                <span class="metric-sub">Menunggu pengiriman</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-title">Tabel Siap</span>
+                <span id="ss-metric-tables" class="metric-value mono">0/0</span>
+                <span class="metric-sub">Skema Satu Sehat Khanza</span>
+              </div>
+            </div>
+
+            <div id="ss-status-banner" class="card banner">
+              Klik 'Muat Ringkasan' untuk mengecek status Encounter, Condition, Observation TTV, Procedure, Vaksin, dan Farmasi Satu Sehat.
+            </div>
+
+            <div class="card table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Jadwal Lokal Khanza</th><th>Dokter RS</th><th>Kode BPJS</th><th>Poli RS</th>
-                    <th>Jam Mulai</th><th>Jam Selesai</th><th>Kuota</th>
+                    <th>Resource FHIR (Tahap 1)</th>
+                    <th>Tabel Mapping Khanza</th>
+                    <th>Total</th>
+                    <th>Terkirim</th>
+                    <th>Pending</th>
+                    <th>Status Skema</th>
                   </tr>
                 </thead>
-                <tbody id="jad-khanza-tbody"></tbody>
+                <tbody id="ss-tbody"></tbody>
               </table>
             </div>
-          </div>
-        </section>
-
-        <!-- DIAGNOSTICS & READ-ONLY CONFIG PAGE -->
-        <section id="page-diagnostics" class="page">
-          <div class="card toolbar">
-            <button id="diag-db-btn" class="btn">Test Koneksi DB</button>
-            <button id="diag-bpjs-btn" class="btn">Test Koneksi BPJS</button>
-            <button id="diag-mapping-btn" class="btn btn-primary">Cek Mapping DB</button>
-            <div class="spacer"></div>
-            <span id="diag-status-label" class="hint">Konfigurasi dikelola via file mount / ENV Docker (read-only).</span>
-          </div>
-
-          <pre id="diag-detail-box" class="card diag-box hidden"></pre>
-
-          <div class="diag-grid">
-            <div class="card section-box">
-              <h3>Database MySQL (Khanza HMS)</h3>
-              <dl id="cfg-db-list" class="kv-list"></dl>
-            </div>
-            <div class="card section-box">
-              <h3>BPJS Mobile JKN Antrean RS</h3>
-              <dl id="cfg-bpjs-list" class="kv-list"></dl>
-            </div>
-            <div class="card section-box">
-              <h3>Jadwal Sinkronisasi &amp; Log</h3>
-              <dl id="cfg-sync-list" class="kv-list"></dl>
-            </div>
-          </div>
-        </section>
+          </section>
+        </div>
       </main>
+
+      <button id="scroll-top-btn" class="btn scroll-top-btn" type="button" aria-label="Kembali ke atas">↑ Atas</button>
     </div>
   </div>
 
   <!-- MANUAL TASK MODAL -->
-  <div id="manual-modal" class="modal-backdrop hidden">
+  <div id="manual-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="manual-title">
     <div class="modal-dialog card">
       <div class="modal-header">
         <h3 id="manual-title">Kirim Manual &amp; Cek BPJS</h3>
-        <button id="manual-close-top" class="btn">✕</button>
+        <button id="manual-close-top" class="btn" type="button" aria-label="Tutup dialog">✕</button>
       </div>
       <div id="manual-info" class="info-box"></div>
       <div id="manual-warnings" class="hint"></div>
 
       <div class="toolbar-inline">
-        <button id="manual-check-bpjs-btn" class="btn">Cek Task di Server BPJS</button>
-        <button id="manual-sync-local-btn" class="btn" disabled>Sinkronkan BPJS -&gt; Lokal</button>
+        <button id="manual-check-bpjs-btn" class="btn" type="button">Cek Task di Server BPJS</button>
+        <button id="manual-sync-local-btn" class="btn" type="button" disabled>Sinkronkan BPJS -&gt; Lokal</button>
         <div class="spacer"></div>
         <span id="manual-bpjs-status" class="hint">Belum cek ke server BPJS.</span>
       </div>
@@ -329,14 +562,103 @@
       <div id="manual-action-status" class="hint"></div>
 
       <div class="modal-footer">
-        <button id="manual-normalize-btn" class="btn">Rapikan Urutan Waktu (+1 mnt)</button>
+        <button id="manual-normalize-btn" class="btn" type="button">Rapikan Urutan Waktu (+1 mnt)</button>
         <div class="spacer"></div>
-        <button id="manual-send-btn" class="btn btn-primary">Kirim Task Terpilih ke BPJS</button>
-        <button id="manual-close-btn" class="btn">Tutup</button>
+        <button id="manual-send-btn" class="btn btn-primary" type="button">Kirim Task Terpilih ke BPJS</button>
+        <button id="manual-close-btn" class="btn" type="button">Tutup</button>
       </div>
     </div>
   </div>
 
-  <script src="/app.js"></script>
+  <!-- APLICARES CREATE / EDIT ROOM MODAL -->
+  <div id="aplicares-room-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ap-room-modal-title">
+    <div class="modal-dialog card" style="width: min(640px, 100%)">
+      <div class="modal-header">
+        <h3 id="ap-room-modal-title">Tambah Ruangan Aplicares</h3>
+        <button id="ap-room-close-top" class="btn" type="button" aria-label="Tutup dialog">✕</button>
+      </div>
+
+      <div class="form-grid">
+        <div class="form-field">
+          <label for="ap-form-option">Pilih Bangsal &amp; Kelas Khanza (opsional)</label>
+          <select id="ap-form-option">
+            <option value="">-- Pilih dari kamar aktif Khanza --</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="ap-form-kodekelas">Kode Kelas Aplicares (BPJS)</label>
+          <input type="text" id="ap-form-kodekelas" list="ap-kelas-datalist" placeholder="mis. KL1 / KL2 / KL3 / VIP / VVP">
+          <datalist id="ap-kelas-datalist"></datalist>
+        </div>
+        <div class="form-field">
+          <label for="ap-form-koderuang">Kode Ruang (kd_bangsal)</label>
+          <input type="text" id="ap-form-koderuang" placeholder="mis. B01">
+        </div>
+        <div class="form-field">
+          <label for="ap-form-namaruang">Nama Ruang</label>
+          <input type="text" id="ap-form-namaruang" placeholder="Nama Bangsal / Ruang">
+        </div>
+        <div class="form-field">
+          <label for="ap-form-kelas">Kelas Khanza (untuk mapping lokal)</label>
+          <select id="ap-form-kelas">
+            <option value="">-- Tanpa mapping lokal --</option>
+            <option value="Kelas 1">Kelas 1</option>
+            <option value="Kelas 2">Kelas 2</option>
+            <option value="Kelas 3">Kelas 3</option>
+            <option value="Kelas Utama">Kelas Utama</option>
+            <option value="Kelas VIP">Kelas VIP</option>
+            <option value="Kelas VVIP">Kelas VVIP</option>
+          </select>
+        </div>
+        <div class="form-field-row">
+          <div class="form-field">
+            <label for="ap-form-kapasitas">Kapasitas</label>
+            <input type="number" id="ap-form-kapasitas" min="0" value="0">
+          </div>
+          <div class="form-field">
+            <label for="ap-form-tersedia">Tersedia</label>
+            <input type="number" id="ap-form-tersedia" min="0" value="0">
+          </div>
+        </div>
+        <label class="inline-check">
+          <input type="checkbox" id="ap-form-save-local" checked> Simpan / perbarui mapping di tabel lokal aplicare_ketersediaan_kamar
+        </label>
+      </div>
+
+      <div id="ap-room-modal-status" class="hint"></div>
+
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button id="ap-room-submit-btn" class="btn btn-primary" type="button">Kirim Create ke BPJS</button>
+        <button id="ap-room-close-btn" class="btn" type="button">Tutup</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- APLICARES REF KELAS MODAL -->
+  <div id="aplicares-ref-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ap-ref-modal-title">
+    <div class="modal-dialog card" style="width: min(560px, 100%)">
+      <div class="modal-header">
+        <h3 id="ap-ref-modal-title">Referensi Kode Kelas Aplicares BPJS</h3>
+        <button id="ap-ref-close-top" class="btn" type="button" aria-label="Tutup dialog">✕</button>
+      </div>
+      <div id="ap-ref-status" class="hint">Memuat referensi kelas...</div>
+      <div class="table-wrap small-table">
+        <table>
+          <thead>
+            <tr>
+              <th>Kode Kelas</th>
+              <th>Nama Kelas</th>
+            </tr>
+          </thead>
+          <tbody id="ap-ref-tbody"></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button id="ap-ref-close-btn" class="btn" type="button">Tutup</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

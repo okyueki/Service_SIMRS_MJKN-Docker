@@ -49,6 +49,7 @@ Aplikasi dibagi menjadi 6 lapisan dengan batas tanggung jawab yang tegas agar lo
 | [`src/mobilejkn/config.py`](../src/mobilejkn/config.py) | Skema dataclass (`AppConfig`), parser & validator JSON, override `MJKN_*`, serta sanitasi view read-only (`sanitize_config_for_display`). |
 | [`src/mobilejkn/bpjs/auth.py`](../src/mobilejkn/bpjs/auth.py) | Pembentukan header autentikasi BPJS (HMAC-SHA256) serta dekripsi payload respons (AES-256-CBC + URI-safe LZString). |
 | [`src/mobilejkn/bpjs/client.py`](../src/mobilejkn/bpjs/client.py) | HTTP client `MobileJknClient` untuk endpoint `/ref/poli`, `/antrean/*`, `/dashboard/*`, dan `/jadwaldokter/*`. |
+| [`src/mobilejkn/bpjs/aplicares_client.py`](../src/mobilejkn/bpjs/aplicares_client.py) | HTTP client `AplicaresClient` dengan kredensial terpisah untuk `/rest/ref/kelas` dan `/rest/bed/*`. |
 | [`src/mobilejkn/db/connection.py`](../src/mobilejkn/db/connection.py) | `DatabaseManager` berbasis PyMySQL (`DictCursor`, `autocommit=True`, `utf8mb4`) dengan `ping(reconnect=True)` dan `threading.RLock`. |
 | [`src/mobilejkn/db/repositories.py`](../src/mobilejkn/db/repositories.py) | Seluruh query terparameterisasi (`%s`) ke skema SIMKES Khanza, termasuk batch query `IN (...)` terpotong per 500 ID (`_chunked`). |
 | [`src/mobilejkn/services/day_mapper.py`](../src/mobilejkn/services/day_mapper.py) | Pemetaan weekday Python ke penamaan hari kerja Khanza (`SENIN`–`SABTU`, Minggu = `AKHAD`). |
@@ -57,6 +58,7 @@ Aplikasi dibagi menjadi 6 lapisan dengan batas tanggung jawab yang tegas agar lo
 | [`src/mobilejkn/services/service_detector.py`](../src/mobilejkn/services/service_detector.py) | Klasifikasi status kroscek antrean (`classify_queue_kroscek`), deteksi timeline klinis (`analyze_service_timeline`), serta rencana & validasi kirim manual. |
 | [`src/mobilejkn/services/queue_queries.py`](../src/mobilejkn/services/queue_queries.py) | Agregasi tabel Check-in, Antrean Batal, dan Onsite dengan status Task 1–7, 99, status kroscek, dan catatan sync terakhir. |
 | [`src/mobilejkn/services/sync_engine.py`](../src/mobilejkn/services/sync_engine.py) | Orkestrator utama `MobileJknSyncEngine` untuk Alur 1–3, rekonsiliasi `/antrean/getlisttask`, dan pengiriman manual. |
+| [`src/mobilejkn/services/aplicares_sync.py`](../src/mobilejkn/services/aplicares_sync.py) | Orkestrator `AplicaresSyncEngine` untuk hitung bed live `kamar`, kroscek RS vs BPJS, dan push `/rest/bed/update`. |
 | [`src/mobilejkn/runner.py`](../src/mobilejkn/runner.py) | `SyncRunner` headless yang mengelola thread worker periodik, buffer log `deque`, state sequence, dan lifecycle resource. |
 | [`src/mobilejkn/web/app.py`](../src/mobilejkn/web/app.py) | Aplikasi FastAPI (`create_app`), lifespan worker, endpoint REST & SSE (`/api/events`), serta penyajian SPA statis (`static/`). |
 
@@ -196,3 +198,14 @@ Untuk membantu tim IT/RM memantau kesenjangan antara layanan klinis di Khanza da
    - Saat container baru menyala melewati `daily_reset_time` hari itu, `_last_daily_reset_date` diinisialisasi ke tanggal hari berjalan agar rentang tanggal manual/awal tidak langsung di-overwrite sampai keesokan harinya.
 4. **Server-Sent Events (`/api/events`)**:
    - Menggunakan generator async `EventSourceResponse` yang memeriksa perubahan `runner.state_seq` dengan `await asyncio.sleep(0.25)` sehingga tidak menahan thread pool AnyIO per tab browser yang terbuka.
+
+---
+
+## 7. Subsistem BPJS Aplicares (Ketersediaan Kamar)
+
+- **Kredensial Terpisah**: `AplicaresConfig` (`aplicares.*` / `MJKN_APLICARES_*`) memakai `cons_id`, `secret_key`, `user_key`, `kode_ppk`, dan `base_url` yang independen dari kredensial Mobile JKN (`bpjs.*`).
+- **Perhitungan Real-Time**: `MobileJknRepository.get_aplicares_rooms_with_live_counts()` menggabungkan `aplicare_ketersediaan_kamar`, `bangsal`, dan agregasi `kamar` (`statusdata = '1'`, `status = 'KOSONG'`) dalam satu query tanpa N+1 query.
+- **Mode Gender Availability**:
+  - `khanza_service` (default): menyamakan `tersediapria`, `tersediawanita`, dan `tersediapriawanita` dengan `tersedia` (sesuai perilaku `KhanzaHMSServiceAplicare`).
+  - `mixed`: mengisi `tersediapria = 0`, `tersediawanita = 0`, dan `tersediapriawanita = tersedia`.
+- **Sinkronisasi Otomatis & Manual**: Saat `aplicares.enabled = true`, `SyncRunner` menjalankan `run_aplicares_cycle()` sesuai `aplicares.sync_interval_minutes`, menyelaraskan `aplicare_ketersediaan_kamar` lokal (bila `update_local_table = true`), dan mengirim `POST /rest/bed/update/{kodeppk}` ke server BPJS.

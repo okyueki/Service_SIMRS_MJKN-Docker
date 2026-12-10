@@ -59,12 +59,42 @@
     return data;
   }
 
-  // Navigation
+  // Navigation & Responsive Drawer
+  const sidebarEl = document.getElementById("sidebar");
+  const sidebarBackdrop = document.getElementById("sidebar-backdrop");
+  const menuToggleBtn = document.getElementById("menu-toggle-btn");
+
+  function setDrawerOpen(open) {
+    if (!sidebarEl || !sidebarBackdrop || !menuToggleBtn) return;
+    sidebarEl.classList.toggle("is-open", open);
+    sidebarBackdrop.classList.toggle("hidden", !open);
+    menuToggleBtn.setAttribute("aria-expanded", String(open));
+  }
+
+  if (menuToggleBtn && sidebarBackdrop) {
+    menuToggleBtn.addEventListener("click", () => {
+      setDrawerOpen(!sidebarEl.classList.contains("is-open"));
+    });
+    sidebarBackdrop.addEventListener("click", () => setDrawerOpen(false));
+  }
+
+  function refreshScrollTriggers() {
+    if (typeof window.ScrollTrigger !== "undefined") {
+      requestAnimationFrame(() => window.ScrollTrigger.refresh());
+    }
+  }
+
   function bindTabButtons(selector, onSelect) {
     document.querySelectorAll(selector).forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(selector).forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(selector).forEach((b) => {
+          b.classList.remove("active");
+          if (b.hasAttribute("aria-selected")) b.setAttribute("aria-selected", "false");
+          if (b.hasAttribute("aria-current")) b.removeAttribute("aria-current");
+        });
         btn.classList.add("active");
+        if (btn.getAttribute("role") === "tab") btn.setAttribute("aria-selected", "true");
+        if (btn.classList.contains("nav-btn")) btn.setAttribute("aria-current", "page");
         onSelect(btn);
       });
     });
@@ -74,13 +104,24 @@
     document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
     const key = btn.dataset.page;
     document.getElementById(`page-${key}`).classList.add("active");
-    document.getElementById("page-title").textContent = btn.textContent;
+    const labelSpan = btn.querySelector("span:last-child");
+    document.getElementById("page-title").textContent = (labelSpan ? labelSpan.textContent : btn.textContent).trim();
+    setDrawerOpen(false);
+    const scroller = document.getElementById("main-content");
+    if (scroller) scroller.scrollTop = 0;
     if (key === "data" && !state.queuesLoadedOnce) {
       loadQueues();
+    }
+    if (key === "aplicares" && !state.aplicaresLoadedOnce) {
+      loadAplicaresRooms();
+    }
+    if (key === "satusehat" && !state.satusehatLoadedOnce) {
+      loadSatuSehatSummary();
     }
     if (key === "diagnostics") {
       loadPublicConfig();
     }
+    refreshScrollTriggers();
   });
 
   // Monitor controls
@@ -88,11 +129,15 @@
   const monTgl2 = document.getElementById("mon-tgl2");
   const dataTgl1 = document.getElementById("data-tgl1");
   const dataTgl2 = document.getElementById("data-tgl2");
+  const ssTgl1 = document.getElementById("ss-tgl1");
+  const ssTgl2 = document.getElementById("ss-tgl2");
   const t0 = todayIso();
   monTgl1.value = t0;
   monTgl2.value = t0;
   dataTgl1.value = t0;
   dataTgl2.value = t0;
+  if (ssTgl1) ssTgl1.value = t0;
+  if (ssTgl2) ssTgl2.value = t0;
 
   async function pushDateRange() {
     if (!monTgl1.value || !monTgl2.value) return;
@@ -383,6 +428,9 @@
   }
 
   function renderQueueTable() {
+    if (!COLUMNS[state.activeTab]) {
+      state.activeTab = "checkin";
+    }
     const cols = COLUMNS[state.activeTab];
     const thead = document.getElementById("queue-thead");
     const tbody = document.getElementById("queue-tbody");
@@ -451,6 +499,7 @@
       state.queuesLoadedOnce = true;
       populateDropdowns();
       renderQueueTable();
+      refreshScrollTriggers();
       status.className = "hint ok";
       status.textContent = `Data dimuat: ${data.counts.checkin} Check-in, ${data.counts.cancel} Batal, ${data.counts.onsite} Onsite`;
     } catch (err) {
@@ -505,6 +554,8 @@
         warnEl.className = "hint ok";
       }
       document.getElementById("inspector-card").classList.remove("hidden");
+      refreshScrollTriggers();
+      document.getElementById("inspector-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
       status.className = "hint ok";
       status.textContent = `Deteksi layanan selesai untuk ${rep.no_rawat} (${rep.events.length} jejak waktu).`;
     } catch (err) {
@@ -522,6 +573,7 @@
   document.getElementById("data-inspect-btn").addEventListener("click", inspectSelectedRow);
   document.getElementById("btn-close-inspector").addEventListener("click", () => {
     document.getElementById("inspector-card").classList.add("hidden");
+    refreshScrollTriggers();
   });
   document.getElementById("data-search-input").addEventListener("input", renderQueueTable);
   document.getElementById("data-poli-filter").addEventListener("change", () => {
@@ -537,9 +589,11 @@
     document.getElementById("data-status-filter").value = "ALL";
     renderQueueTable();
   });
-  bindTabButtons(".tab-btn", (btn) => {
+  bindTabButtons("#page-data .tab-btn", (btn) => {
+    if (!btn.dataset.tab || !COLUMNS[btn.dataset.tab]) return;
     state.activeTab = btn.dataset.tab;
     renderQueueTable();
+    refreshScrollTriggers();
   });
 
   // Manual Task Modal
@@ -766,6 +820,34 @@
         ["Verify SSL", cfg.bpjs.verify_ssl ? "Ya" : "Tidak"],
         ["HTTP Timeout", `${cfg.bpjs.timeout_seconds} detik`],
       ]);
+      if (cfg.aplicares) {
+        fill("cfg-aplicares-list", [
+          ["Auto-Sync", cfg.aplicares.enabled ? "Aktif" : "Nonaktif"],
+          ["Environment", cfg.aplicares.environment],
+          ["Base URL", cfg.aplicares.base_url],
+          ["Kode PPK", cfg.aplicares.kode_ppk || "Auto (setting.kode_ppk)"],
+          ["Cons ID", cfg.aplicares.has_cons_id ? "Tersedia (tersembunyi)" : "Kosong"],
+          ["Secret Key", cfg.aplicares.has_secret_key ? "Tersedia (tersembunyi)" : "Kosong"],
+          ["User Key", cfg.aplicares.has_user_key ? "Tersedia (tersembunyi)" : "Kosong"],
+          ["Interval Sync", `${cfg.aplicares.sync_interval_minutes} menit`],
+          ["Mode Tersedia", cfg.aplicares.availability_mode],
+          ["Verify SSL", cfg.aplicares.verify_ssl ? "Ya" : "Tidak"],
+        ]);
+      }
+      if (cfg.satusehat) {
+        fill("cfg-satusehat-list", [
+          ["Auto-Sync", cfg.satusehat.enabled ? "Aktif (Worker Terpisah)" : "Nonaktif"],
+          ["Environment", cfg.satusehat.environment],
+          ["Auth URL", cfg.satusehat.auth_url],
+          ["FHIR URL", cfg.satusehat.fhir_url],
+          ["Organization ID", cfg.satusehat.has_organization_id ? "Tersedia (tersembunyi)" : "Kosong"],
+          ["Client ID", cfg.satusehat.has_client_id ? "Tersedia (tersembunyi)" : "Kosong"],
+          ["Client Secret", cfg.satusehat.has_client_secret ? "Tersedia (tersembunyi)" : "Kosong"],
+          ["Fast / Batch", `${cfg.satusehat.fast_interval_minutes} mnt / ${cfg.satusehat.batch_interval_minutes} mnt`],
+          ["Worker Pool", `${cfg.satusehat.max_workers} thread`],
+          ["Verify SSL", cfg.satusehat.verify_ssl ? "Ya" : "Tidak"],
+        ]);
+      }
       fill("cfg-sync-list", [
         ["Interval Sync", `${cfg.sync.interval_minutes} menit`],
         ["Detik Trigger", `${cfg.sync.trigger_second}`],
@@ -797,6 +879,8 @@
 
   document.getElementById("diag-db-btn").addEventListener("click", () => runDiag("/api/diagnostics/db", "koneksi database"));
   document.getElementById("diag-bpjs-btn").addEventListener("click", () => runDiag("/api/diagnostics/bpjs", "koneksi BPJS"));
+  document.getElementById("diag-aplicares-btn").addEventListener("click", () => runDiag("/api/diagnostics/aplicares", "koneksi Aplicares"));
+  document.getElementById("diag-satusehat-btn").addEventListener("click", () => runDiag("/api/diagnostics/satusehat", "koneksi Satu Sehat"));
   document.getElementById("diag-mapping-btn").addEventListener("click", () => runDiag("/api/diagnostics/mapping", "mapping DB"));
 
   // Server BPJS Panels (Dashboard, Pendaftaran, Jadwal HFIS)
@@ -817,6 +901,7 @@
   bindTabButtons(".bpjs-tab-btn", (btn) => {
     document.querySelectorAll(".bpjs-panel").forEach((p) => p.classList.add("hidden"));
     document.getElementById(`bpjs-panel-${btn.dataset.bpjsTab}`).classList.remove("hidden");
+    refreshScrollTriggers();
   });
 
   dashMode.addEventListener("change", () => {
@@ -853,6 +938,7 @@
       }).join("");
       st.textContent = res.ok ? `Dashboard dimuat (${items.length} poli).` : `BPJS (${res.code}): ${res.message}`;
       st.className = res.ok ? "hint ok" : "hint error";
+      refreshScrollTriggers();
     } catch (err) {
       st.textContent = `Error: ${err.message}`;
       st.className = "hint error";
@@ -895,6 +981,7 @@
         ? `Pendaftaran BPJS dimuat (${cachedPendItems.length} antrean)${warn}.`
         : `BPJS (${res.code}): ${res.message}`;
       st.className = res.ok ? "hint ok" : "hint error";
+      refreshScrollTriggers();
     } catch (err) {
       st.textContent = `Error: ${err.message}`;
       st.className = "hint error";
@@ -935,13 +1022,496 @@
         ? `Jadwal HFIS ${poli} (${res.hari_kerja}): ${items.length} entri${warn}.`
         : `BPJS (${res.code}): ${res.message}`;
       st.className = res.ok ? "hint ok" : "hint error";
+      refreshScrollTriggers();
+      st.className = res.ok ? "hint ok" : "hint error";
     } catch (err) {
       st.textContent = `Error: ${err.message}`;
       st.className = "hint error";
     }
   });
 
+  // Aplicares Bed Availability
+  let cachedAplicaresItems = [];
+  let cachedAplicaresOptions = [];
+  let aplicaresModalMode = "create";
+
+  function aplicaresBadgeClass(status) {
+    if (status === "Cocok") return "badge badge-ok";
+    if (status === "Perlu Sync") return "badge badge-warn";
+    if (status === "Belum di BPJS" || status === "Hanya di BPJS") return "badge badge-err";
+    return "badge badge-muted";
+  }
+
+  function fmtBpjsLastUpdate(raw) {
+    const text = String(raw ?? "").trim();
+    if (!text) return "-";
+    if (/^\d{10,13}$/.test(text)) {
+      const ms = text.length === 10 ? Number(text) * 1000 : Number(text);
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime())) {
+        const p = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+      }
+    }
+    return text;
+  }
+
+  function renderAplicaresTable() {
+    const q = document.getElementById("ap-search").value.trim().toLowerCase();
+    const stFilter = document.getElementById("ap-status-filter").value;
+    const rows = cachedAplicaresItems.filter((r) => {
+      if (stFilter !== "ALL" && r.match_status !== stFilter) return false;
+      if (q) {
+        const hay = [r.kodekelas, r.koderuang, r.namaruang, r.kelas, r.match_status]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const tbody = document.getElementById("ap-tbody");
+    tbody.replaceChildren();
+    const frag = document.createDocumentFragment();
+
+    for (const r of rows) {
+      const tr = document.createElement("tr");
+      const capRs = r.kapasitas_rs ?? "-";
+      const avRs = r.tersedia_rs ?? "-";
+      const capBpjs = r.bpjs_kapasitas ?? "-";
+      const avBpjs = r.bpjs_tersedia ?? "-";
+      tr.innerHTML = `
+        <td class="mono">${esc(r.kodekelas)}</td>
+        <td class="mono">${esc(r.koderuang)}</td>
+        <td>${esc(r.namaruang || "-")}</td>
+        <td>${esc(r.kelas || "-")}</td>
+        <td class="mono">${esc(capRs)}</td>
+        <td class="mono">${esc(avRs)}</td>
+        <td class="mono">${esc(capBpjs)}</td>
+        <td class="mono">${esc(avBpjs)}</td>
+        <td class="mono">${esc(fmtBpjsLastUpdate(r.bpjs_lastupdate))}</td>
+        <td><span class="${aplicaresBadgeClass(r.match_status)}">${esc(r.match_status)}</span></td>
+        <td></td>
+      `;
+
+      const actionCell = tr.lastElementChild;
+      const group = document.createElement("div");
+      group.className = "action-group";
+
+      if (r.in_local) {
+        const btnAction = document.createElement("button");
+        btnAction.type = "button";
+        btnAction.className = "btn btn-sm";
+        btnAction.textContent = r.in_bpjs ? "Update" : "Create";
+        btnAction.addEventListener("click", () => {
+          openAplicaresRoomModal(r.in_bpjs ? "update" : "create", {
+            kodekelas: r.kodekelas,
+            koderuang: r.koderuang,
+            namaruang: r.namaruang,
+            kelas: r.kelas,
+            kapasitas: r.kapasitas_rs ?? 0,
+            tersedia: r.tersedia_rs ?? 0,
+            save_local: true,
+          });
+        });
+        group.appendChild(btnAction);
+      }
+
+      if (r.in_bpjs) {
+        const btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "btn btn-sm btn-danger";
+        btnDel.textContent = "Hapus";
+        btnDel.addEventListener("click", async () => {
+          const msg = r.in_local
+            ? `Hapus ruangan ${r.kodekelas} (${r.namaruang || r.koderuang}) dari server BPJS Aplicares?`
+            : `Hapus ruangan ${r.kodekelas} (${r.koderuang}) yang hanya ada di BPJS?`;
+          if (!window.confirm(msg)) return;
+          const banner = document.getElementById("ap-status-banner");
+          banner.className = "card banner";
+          banner.textContent = `Menghapus ${r.kodekelas}/${r.koderuang} di BPJS Aplicares...`;
+          try {
+            const res = await api("/api/aplicares/rooms/delete", {
+              method: "POST",
+              body: JSON.stringify({
+                kodekelas: r.kodekelas,
+                koderuang: r.koderuang,
+                delete_local: false,
+              }),
+            });
+            banner.className = res.ok ? "card banner ok" : "card banner error";
+            banner.textContent = res.ok
+              ? `Ruangan ${r.kodekelas}/${r.koderuang} berhasil dihapus dari BPJS (${res.message}).`
+              : `Gagal hapus di BPJS (${res.code}): ${res.message}`;
+            if (res.ok) await loadAplicaresRooms();
+          } catch (err) {
+            banner.className = "card banner error";
+            banner.textContent = `Error hapus: ${err.message}`;
+          }
+        });
+        group.appendChild(btnDel);
+      }
+
+      actionCell.appendChild(group);
+      frag.appendChild(tr);
+    }
+
+    tbody.appendChild(frag);
+    refreshScrollTriggers();
+  }
+
+  async function loadAplicaresRooms() {
+    const btn = document.getElementById("ap-load-btn");
+    const banner = document.getElementById("ap-status-banner");
+    btn.disabled = true;
+    banner.className = "card banner";
+    banner.textContent = "Memuat data kamar Khanza & kroscek server BPJS Aplicares...";
+    try {
+      const res = await api("/api/aplicares/rooms");
+      state.aplicaresLoadedOnce = true;
+      cachedAplicaresItems = res.items || [];
+      cachedAplicaresOptions = res.options || [];
+
+      document.getElementById("ap-ppk-pill").textContent = `PPK: ${res.kode_ppk || "-"}`;
+      const enPill = document.getElementById("ap-enabled-pill");
+      enPill.textContent = res.enabled ? "Auto-Sync: Aktif" : "Auto-Sync: Nonaktif";
+      enPill.className = `pill ${res.enabled ? "pill-ok" : "pill-neutral"}`;
+
+      const counts = res.counts || {};
+      document.getElementById("ap-metric-total").textContent = counts.total ?? 0;
+      document.getElementById("ap-metric-cocok").textContent = counts.cocok ?? 0;
+      document.getElementById("ap-metric-diff").textContent = counts.perlu_sync ?? 0;
+      document.getElementById("ap-metric-unmatched").textContent =
+        (counts.belum_di_bpjs ?? 0) + (counts.hanya_di_bpjs ?? 0);
+
+      const optSel = document.getElementById("ap-form-option");
+      optSel.innerHTML =
+        `<option value="">-- Pilih dari kamar aktif Khanza --</option>` +
+        cachedAplicaresOptions
+          .map((o, idx) =>
+            `<option value="${idx}">${esc(o.nm_bangsal)} (${esc(o.kd_bangsal)}) — ${esc(o.kelas)} [${esc(o.tersedia_live)}/${esc(o.kapasitas_live)}]</option>`
+          )
+          .join("");
+
+      banner.className = res.bpjs_ok ? "card banner ok" : "card banner error";
+      banner.textContent = res.bpjs_message || "Data lokal dimuat.";
+      renderAplicaresTable();
+    } catch (err) {
+      banner.className = "card banner error";
+      banner.textContent = `Gagal memuat Aplicares: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  document.getElementById("ap-load-btn").addEventListener("click", loadAplicaresRooms);
+  document.getElementById("ap-search").addEventListener("input", renderAplicaresTable);
+  document.getElementById("ap-status-filter").addEventListener("change", renderAplicaresTable);
+
+  document.getElementById("ap-sync-btn").addEventListener("click", async () => {
+    const btn = document.getElementById("ap-sync-btn");
+    const banner = document.getElementById("ap-status-banner");
+    btn.disabled = true;
+    banner.className = "card banner";
+    banner.textContent = "Menyinkronkan seluruh ketersediaan bed ke BPJS Aplicares...";
+    try {
+      const res = await api("/api/aplicares/sync", { method: "POST" });
+      banner.className = res.ok ? "card banner ok" : "card banner error";
+      banner.textContent = res.message || "Sync selesai.";
+      await loadAplicaresRooms();
+    } catch (err) {
+      banner.className = "card banner error";
+      banner.textContent = `Gagal sync Aplicares: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  const apRoomModal = document.getElementById("aplicares-room-modal");
+  const closeApRoomModal = () => apRoomModal.classList.add("hidden");
+  document.getElementById("ap-room-close-top").addEventListener("click", closeApRoomModal);
+  document.getElementById("ap-room-close-btn").addEventListener("click", closeApRoomModal);
+
+  function openAplicaresRoomModal(mode, prefill = {}) {
+    aplicaresModalMode = mode === "update" ? "update" : "create";
+    document.getElementById("ap-room-modal-title").textContent =
+      aplicaresModalMode === "update" ? "Update Bed Aplicares" : "Tambah / Create Ruangan Aplicares";
+    document.getElementById("ap-room-submit-btn").textContent =
+      aplicaresModalMode === "update" ? "Kirim Update ke BPJS" : "Kirim Create ke BPJS";
+    document.getElementById("ap-form-option").value = "";
+    document.getElementById("ap-form-kodekelas").value = prefill.kodekelas || "";
+    document.getElementById("ap-form-koderuang").value = prefill.koderuang || "";
+    document.getElementById("ap-form-namaruang").value = prefill.namaruang || "";
+    document.getElementById("ap-form-kelas").value = prefill.kelas || "";
+    document.getElementById("ap-form-kapasitas").value = prefill.kapasitas ?? 0;
+    document.getElementById("ap-form-tersedia").value = prefill.tersedia ?? 0;
+    document.getElementById("ap-form-save-local").checked = prefill.save_local !== false;
+    const st = document.getElementById("ap-room-modal-status");
+    st.className = "hint";
+    st.textContent = "Periksa kode kelas Aplicares dan kapasitas lalu kirim.";
+    apRoomModal.classList.remove("hidden");
+  }
+
+  document.getElementById("ap-create-btn").addEventListener("click", () => {
+    openAplicaresRoomModal("create");
+  });
+
+  document.getElementById("ap-form-option").addEventListener("change", (ev) => {
+    const idx = ev.target.value;
+    if (idx === "" || !cachedAplicaresOptions[Number(idx)]) return;
+    const opt = cachedAplicaresOptions[Number(idx)];
+    document.getElementById("ap-form-koderuang").value = opt.kd_bangsal || "";
+    document.getElementById("ap-form-namaruang").value = opt.nm_bangsal || "";
+    document.getElementById("ap-form-kelas").value = opt.kelas || "";
+    document.getElementById("ap-form-kapasitas").value = opt.kapasitas_live ?? 0;
+    document.getElementById("ap-form-tersedia").value = opt.tersedia_live ?? 0;
+  });
+
+  document.getElementById("ap-room-submit-btn").addEventListener("click", async () => {
+    const st = document.getElementById("ap-room-modal-status");
+    const body = {
+      kodekelas: document.getElementById("ap-form-kodekelas").value.trim(),
+      koderuang: document.getElementById("ap-form-koderuang").value.trim(),
+      namaruang: document.getElementById("ap-form-namaruang").value.trim(),
+      kelas: document.getElementById("ap-form-kelas").value,
+      kapasitas: Number(document.getElementById("ap-form-kapasitas").value || 0),
+      tersedia: Number(document.getElementById("ap-form-tersedia").value || 0),
+      save_local: document.getElementById("ap-form-save-local").checked,
+    };
+    if (!body.kodekelas || !body.koderuang || !body.namaruang) {
+      st.className = "hint error";
+      st.textContent = "Kode kelas, kode ruang, dan nama ruang wajib diisi.";
+      return;
+    }
+    st.className = "hint";
+    st.textContent = `Mengirim ${aplicaresModalMode} ke BPJS Aplicares...`;
+    try {
+      const endpoint =
+        aplicaresModalMode === "update" ? "/api/aplicares/rooms/update" : "/api/aplicares/rooms/create";
+      const res = await api(endpoint, { method: "POST", body: JSON.stringify(body) });
+      st.className = res.ok ? "hint ok" : "hint error";
+      const note = res.local_note ? ` (${res.local_note})` : "";
+      st.textContent = res.ok
+        ? `Berhasil (${res.code}): ${res.message}${note}`
+        : `BPJS menolak (${res.code}): ${res.message}`;
+      if (res.ok) {
+        await loadAplicaresRooms();
+      }
+    } catch (err) {
+      st.className = "hint error";
+      st.textContent = `Error: ${err.message}`;
+    }
+  });
+
+  const apRefModal = document.getElementById("aplicares-ref-modal");
+  const closeApRefModal = () => apRefModal.classList.add("hidden");
+  document.getElementById("ap-ref-close-top").addEventListener("click", closeApRefModal);
+  document.getElementById("ap-ref-close-btn").addEventListener("click", closeApRefModal);
+
+  document.getElementById("ap-ref-btn").addEventListener("click", async () => {
+    const st = document.getElementById("ap-ref-status");
+    const tbody = document.getElementById("ap-ref-tbody");
+    st.className = "hint";
+    st.textContent = "Mengambil referensi kelas dari BPJS Aplicares...";
+    tbody.innerHTML = "";
+    apRefModal.classList.remove("hidden");
+    try {
+      const res = await api("/api/aplicares/ref-kelas");
+      const items = res.items || [];
+      tbody.innerHTML = items
+        .map((it) => `<tr><td class="mono">${esc(it.kodekelas || "-")}</td><td>${esc(it.namakelas || "-")}</td></tr>`)
+        .join("");
+      document.getElementById("ap-kelas-datalist").innerHTML = items
+        .map((it) => `<option value="${esc(it.kodekelas || "")}">${esc(it.namakelas || "")}</option>`)
+        .join("");
+      st.className = res.ok ? "hint ok" : "hint error";
+      st.textContent = res.ok
+        ? `Ditemukan ${items.length} referensi kelas.`
+        : `BPJS (${res.code}): ${res.message}`;
+    } catch (err) {
+      st.className = "hint error";
+      st.textContent = `Error: ${err.message}`;
+    }
+  });
+
+  // Kemenkes Satu Sehat (Stage 1)
+  async function loadSatuSehatSummary() {
+    const btn = document.getElementById("ss-load-btn");
+    const banner = document.getElementById("ss-status-banner");
+    const t1 = ssTgl1 ? ssTgl1.value : t0;
+    const t2 = ssTgl2 ? ssTgl2.value : t0;
+    btn.disabled = true;
+    banner.className = "card banner";
+    banner.textContent = "Memuat ringkasan tabel Satu Sehat dari Khanza...";
+    try {
+      const qs = `tanggal1=${encodeURIComponent(t1)}&tanggal2=${encodeURIComponent(t2)}`;
+      const res = await api(`/api/satusehat/summary?${qs}`);
+      state.satusehatLoadedOnce = true;
+
+      const envPill = document.getElementById("ss-env-pill");
+      envPill.textContent = res.environment || "STAGING";
+      envPill.className = `pill ${res.environment === "PROD" ? "pill-ok" : "pill-neutral"} mono`;
+
+      const enPill = document.getElementById("ss-enabled-pill");
+      enPill.textContent = res.enabled ? "Auto-Sync: Aktif" : "Auto-Sync: Nonaktif";
+      enPill.className = `pill ${res.enabled ? "pill-ok" : "pill-neutral"}`;
+
+      const items = res.items || [];
+      const totals = res.totals || {};
+      const readyCount = items.filter((it) => it.table_ready).length;
+      document.getElementById("ss-metric-total").textContent = totals.total ?? 0;
+      document.getElementById("ss-metric-sent").textContent = totals.sent ?? 0;
+      document.getElementById("ss-metric-pending").textContent = totals.pending ?? 0;
+      document.getElementById("ss-metric-tables").textContent = `${readyCount}/${items.length}`;
+
+      const tbody = document.getElementById("ss-tbody");
+      tbody.innerHTML = items.map((it) => {
+        const badgeCls = !it.table_ready
+          ? "badge badge-err"
+          : it.pending > 0
+            ? "badge badge-warn"
+            : "badge badge-ok";
+        const badgeLabel = !it.table_ready
+          ? "Tabel Belum Ada"
+          : it.pending > 0
+            ? "Ada Pending"
+            : "Siap / Selesai";
+        return `<tr>
+          <td>${esc(it.resource)}</td>
+          <td class="mono">${esc(it.table)}</td>
+          <td class="mono">${esc(it.total)}</td>
+          <td class="mono">${esc(it.sent)}</td>
+          <td class="mono">${esc(it.pending)}</td>
+          <td><span class="${badgeCls}">${esc(badgeLabel)}</span></td>
+        </tr>`;
+      }).join("");
+
+      if (!res.has_organization_id || !res.has_credentials) {
+        banner.className = "card banner error";
+        banner.textContent = "Ringkasan lokal dimuat, tetapi Organization ID / Client ID / Client Secret Satu Sehat belum lengkap.";
+      } else {
+        banner.className = "card banner ok";
+        banner.textContent = `Ringkasan Satu Sehat ${res.tanggal1}..${res.tanggal2}: ${totals.sent ?? 0} terkirim, ${totals.pending ?? 0} pending.`;
+      }
+      refreshScrollTriggers();
+    } catch (err) {
+      banner.className = "card banner error";
+      banner.textContent = `Gagal memuat ringkasan Satu Sehat: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function triggerSatuSehatSync(mode) {
+    const fastBtn = document.getElementById("ss-fast-btn");
+    const fullBtn = document.getElementById("ss-sync-btn");
+    const banner = document.getElementById("ss-status-banner");
+    fastBtn.disabled = true;
+    fullBtn.disabled = true;
+    banner.className = "card banner";
+    banner.textContent = `Menjalankan sinkronisasi Satu Sehat (${mode})...`;
+    try {
+      const res = await api("/api/satusehat/sync", {
+        method: "POST",
+        body: JSON.stringify({
+          mode,
+          tanggal1: ssTgl1 ? ssTgl1.value : null,
+          tanggal2: ssTgl2 ? ssTgl2.value : null,
+        }),
+      });
+      banner.className = res.ok ? "card banner ok" : "card banner error";
+      banner.textContent = res.message || "Sinkronisasi Satu Sehat selesai.";
+      await loadSatuSehatSummary();
+    } catch (err) {
+      banner.className = "card banner error";
+      banner.textContent = `Gagal sync Satu Sehat: ${err.message}`;
+    } finally {
+      fastBtn.disabled = false;
+      fullBtn.disabled = false;
+    }
+  }
+
+  document.getElementById("ss-load-btn").addEventListener("click", loadSatuSehatSummary);
+  document.getElementById("ss-fast-btn").addEventListener("click", () => triggerSatuSehatSync("fast"));
+  document.getElementById("ss-sync-btn").addEventListener("click", () => triggerSatuSehatSync("full"));
+
+  // GSAP + ScrollTrigger (scroll-driven progress bar, header elevation, back-to-top, one-time KPI entrance)
+  function initMotion() {
+    const scrollTopBtn = document.getElementById("scroll-top-btn");
+    const scroller = document.getElementById("main-content");
+    const headerEl = document.getElementById("app-header");
+    if (scrollTopBtn && scroller) {
+      scrollTopBtn.addEventListener("click", () => {
+        scroller.scrollTo({ top: 0, behavior: "smooth" });
+      });
+    }
+
+    if (typeof window.gsap === "undefined" || typeof window.ScrollTrigger === "undefined") {
+      return;
+    }
+
+    const gsap = window.gsap;
+    const ScrollTrigger = window.ScrollTrigger;
+    gsap.registerPlugin(ScrollTrigger);
+
+    const mm = gsap.matchMedia();
+    mm.add("(prefers-reduced-motion: no-preference)", () => {
+      // One-time load entrance for primary KPI cards (never re-triggered on scroll)
+      gsap.from("#page-monitor .metric-card", {
+        y: 10,
+        opacity: 0,
+        duration: 0.45,
+        stagger: 0.05,
+        ease: "power2.out",
+        clearProps: "transform,opacity",
+      });
+
+      const progressBar = document.getElementById("scroll-progress-bar");
+      if (scroller && document.querySelector(".content-inner") && progressBar) {
+        const syncProgressVisibility = () => {
+          const scrollable = scroller.scrollHeight > scroller.clientHeight + 2;
+          progressBar.style.opacity = scrollable ? "1" : "0";
+        };
+        syncProgressVisibility();
+
+        // Scroll-linked progress hairline under the header
+        gsap.to(progressBar, {
+          scaleX: 1,
+          ease: "none",
+          scrollTrigger: {
+            id: "content-scroll-progress",
+            trigger: ".content-inner",
+            scroller: scroller,
+            start: "top top",
+            end: "bottom bottom",
+            scrub: true,
+            onRefresh: syncProgressVisibility,
+          },
+        });
+
+        // Header elevation + back-to-top visibility based on .content scroll offset
+        ScrollTrigger.create({
+          id: "content-scroll-chrome",
+          scroller: scroller,
+          trigger: ".content-inner",
+          start: "top -40",
+          end: "max",
+          onEnter: () => {
+            if (headerEl) headerEl.classList.add("is-scrolled");
+            if (scrollTopBtn) scrollTopBtn.classList.add("is-visible");
+          },
+          onLeaveBack: () => {
+            if (headerEl) headerEl.classList.remove("is-scrolled");
+            if (scrollTopBtn) scrollTopBtn.classList.remove("is-visible");
+          },
+        });
+      }
+    });
+  }
+
   // Boot
+  initMotion();
   api("/api/status").then(applySnapshot).catch(() => {});
   startSSE();
 })();
