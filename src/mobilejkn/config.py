@@ -92,6 +92,20 @@ class SatuSehatConfig:
 
 
 @dataclass
+class OrthancConfig:
+    """Orthanc PACS REST credentials and DICOM Router forwarding settings."""
+
+    enabled: bool = False
+    url: str = ""
+    port: int = 8042
+    username: str = ""
+    password: str = ""
+    modality: str = "DICOMROUTER"
+    timeout_seconds: int = 15
+    verify_ssl: bool = False
+
+
+@dataclass
 class SyncConfig:
     """Background scheduler and daily reset timing settings."""
 
@@ -115,6 +129,7 @@ class AppConfig:
     bpjs: BpjsConfig = field(default_factory=BpjsConfig)
     aplicares: AplicaresConfig = field(default_factory=AplicaresConfig)
     satusehat: SatuSehatConfig = field(default_factory=SatuSehatConfig)
+    orthanc: OrthancConfig = field(default_factory=OrthancConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     ui: UiConfig = field(default_factory=UiConfig)
 
@@ -219,6 +234,16 @@ def validate_config(config: AppConfig) -> AppConfig:
         raise ConfigError(
             f"Invalid value for 'satusehat.max_workers': must be between 1 and 16, got {config.satusehat.max_workers}"
         )
+    if not (1 <= config.orthanc.port <= 65535):
+        raise ConfigError(
+            f"Invalid value for 'orthanc.port': must be between 1 and 65535, got {config.orthanc.port}"
+        )
+    if config.orthanc.timeout_seconds < 1:
+        raise ConfigError(
+            f"Invalid value for 'orthanc.timeout_seconds': must be >= 1, got {config.orthanc.timeout_seconds}"
+        )
+    if not config.orthanc.modality.strip():
+        raise ConfigError("Invalid value for 'orthanc.modality': must not be empty")
     if config.sync.interval_minutes < 1:
         raise ConfigError(
             f"Invalid value for 'sync.interval_minutes': must be >= 1, got {config.sync.interval_minutes}"
@@ -270,6 +295,7 @@ def load_config(path: Path) -> AppConfig:
         bpjs=_build_section(BpjsConfig, raw_data, "bpjs"),
         aplicares=_build_section(AplicaresConfig, raw_data, "aplicares"),
         satusehat=_build_section(SatuSehatConfig, raw_data, "satusehat"),
+        orthanc=_build_section(OrthancConfig, raw_data, "orthanc"),
         sync=_build_section(SyncConfig, raw_data, "sync"),
         ui=_build_section(UiConfig, raw_data, "ui"),
     )
@@ -285,6 +311,7 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
     bpjs = BpjsConfig(**asdict(config.bpjs))
     aplicares = AplicaresConfig(**asdict(config.aplicares))
     satusehat = SatuSehatConfig(**asdict(config.satusehat))
+    orthanc = OrthancConfig(**asdict(config.orthanc))
     sync = SyncConfig(**asdict(config.sync))
     ui = UiConfig(**asdict(config.ui))
 
@@ -328,6 +355,14 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
         ("MJKN_SATUSEHAT_STATE_DB_PATH", satusehat, "state_db_path", str),
         ("MJKN_SATUSEHAT_ALLERGY_MAPPING_PATH", satusehat, "allergy_mapping_path", str),
         ("MJKN_SATUSEHAT_MAX_WORKERS", satusehat, "max_workers", int),
+        ("MJKN_ORTHANC_ENABLED", orthanc, "enabled", bool),
+        ("MJKN_ORTHANC_URL", orthanc, "url", str),
+        ("MJKN_ORTHANC_PORT", orthanc, "port", int),
+        ("MJKN_ORTHANC_USERNAME", orthanc, "username", str),
+        ("MJKN_ORTHANC_PASSWORD", orthanc, "password", str),
+        ("MJKN_ORTHANC_MODALITY", orthanc, "modality", str),
+        ("MJKN_ORTHANC_TIMEOUT_SECONDS", orthanc, "timeout_seconds", int),
+        ("MJKN_ORTHANC_VERIFY_SSL", orthanc, "verify_ssl", bool),
         ("MJKN_SYNC_INTERVAL_MINUTES", sync, "interval_minutes", int),
         ("MJKN_SYNC_TRIGGER_SECOND", sync, "trigger_second", int),
         ("MJKN_SYNC_DAILY_RESET_TIME", sync, "daily_reset_time", str),
@@ -355,6 +390,7 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
             bpjs=bpjs,
             aplicares=aplicares,
             satusehat=satusehat,
+            orthanc=orthanc,
             sync=sync,
             ui=ui,
         )
@@ -428,6 +464,16 @@ def sanitize_config_for_display(config: AppConfig) -> dict[str, Any]:
             "state_db_path": config.satusehat.state_db_path,
             "allergy_mapping_path": config.satusehat.allergy_mapping_path,
             "max_workers": config.satusehat.max_workers,
+        },
+        "orthanc": {
+            "enabled": config.orthanc.enabled,
+            "url": config.orthanc.url,
+            "port": config.orthanc.port,
+            "has_username": bool(config.orthanc.username),
+            "has_password": bool(config.orthanc.password),
+            "modality": config.orthanc.modality,
+            "timeout_seconds": config.orthanc.timeout_seconds,
+            "verify_ssl": config.orthanc.verify_ssl,
         },
         "sync": asdict(config.sync),
         "ui": asdict(config.ui),

@@ -244,12 +244,14 @@ class SatuSehatRepository(MobileJknRepository):
         tgl1: date,
         tgl2: date,
         no_rawat: str | None = None,
+        *,
+        date_column: str = "r.tgl_registrasi",
     ) -> tuple[str, tuple[Any, ...]]:
         """Build date-range or single-``no_rawat`` WHERE predicate and SQL parameters."""
         clean_nr = (no_rawat or "").strip()
         if clean_nr:
             return ("r.no_rawat = %s", (clean_nr,))
-        return ("r.tgl_registrasi BETWEEN %s AND %s", (tgl1.isoformat(), tgl2.isoformat()))
+        return (f"{date_column} BETWEEN %s AND %s", (tgl1.isoformat(), tgl2.isoformat()))
 
     # --- Encounter ---
 
@@ -1383,6 +1385,85 @@ class SatuSehatRepository(MobileJknRepository):
             (no_resep, kode_brng, no_racik, id_medicationstatement),
         )
 
+    # --- Stage 2B: QuestionnaireResponse (Telaah Resep & Obat) ---
+
+    def get_pending_questionnaire_responses(
+        self,
+        tgl1: date,
+        tgl2: date,
+        *,
+        no_rawat: str | None = None,
+        unavailable: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch pharmacy review records (telaah_farmasi) not yet sent as QuestionnaireResponse."""
+        unavail = unavailable if unavailable is not None else []
+        scope_sql, scope_params = self._scope_filter(
+            tgl1, tgl2, no_rawat, date_column="ro.tgl_peresepan"
+        )
+        sql = (
+            "SELECT r.tgl_registrasi, r.jam_reg, r.no_rawat, r.no_rkm_medis, "
+            "p.nm_pasien, p.no_ktp, pg.nama, pg.no_ktp AS ktp_praktisi, "
+            "sse.id_encounter, ro.tgl_peresepan, ro.jam_peresepan, ro.no_resep, "
+            "tf.resep_identifikasi_pasien, tf.resep_ket_identifikasi_pasien, "
+            "tf.resep_tepat_obat, tf.resep_ket_tepat_obat, "
+            "tf.resep_tepat_dosis, tf.resep_ket_tepat_dosis, "
+            "tf.resep_tepat_cara_pemberian, tf.resep_ket_tepat_cara_pemberian, "
+            "tf.resep_tepat_waktu_pemberian, tf.resep_ket_tepat_waktu_pemberian, "
+            "tf.resep_ada_tidak_duplikasi_obat, tf.resep_ket_ada_tidak_duplikasi_obat, "
+            "tf.resep_interaksi_obat, tf.resep_ket_interaksi_obat, "
+            "tf.resep_kontra_indikasi_obat, tf.resep_ket_kontra_indikasi_obat, "
+            "tf.obat_tepat_pasien, tf.obat_tepat_obat, tf.obat_tepat_dosis, "
+            "tf.obat_tepat_cara_pemberian, tf.obat_tepat_waktu_pemberian "
+            "FROM reg_periksa r "
+            "INNER JOIN pasien p ON r.no_rkm_medis = p.no_rkm_medis "
+            "INNER JOIN resep_obat ro ON r.no_rawat = ro.no_rawat "
+            "INNER JOIN telaah_farmasi tf ON tf.no_resep = ro.no_resep "
+            "INNER JOIN pegawai pg ON tf.nip = pg.nik "
+            "INNER JOIN satu_sehat_encounter sse ON sse.no_rawat = r.no_rawat "
+            "LEFT JOIN satu_sehat_questionresponse_telaah_farmasi ssqr "
+            "ON ssqr.no_resep = ro.no_resep "
+            f"WHERE {scope_sql} "
+            "AND (ssqr.id_questionresponse IS NULL OR ssqr.id_questionresponse = '')"
+        )
+        return self._fetchall_safe(
+            sql,
+            scope_params,
+            unavail,
+            "satu_sehat_questionresponse_telaah_farmasi",
+        )
+
+    def save_questionnaire_response(self, no_resep: str, id_questionresponse: str) -> int:
+        return self._execute(
+            "INSERT INTO satu_sehat_questionresponse_telaah_farmasi "
+            "(no_resep, id_questionresponse) VALUES (%s, %s) "
+            "ON DUPLICATE KEY UPDATE id_questionresponse = VALUES(id_questionresponse)",
+            (no_resep, id_questionresponse),
+        )
+
+    # --- Orthanc DICOM Router ---
+
+    def get_radiology_patients_for_dicom(
+        self,
+        tgl1: date,
+        tgl2: date,
+        *,
+        no_rawat: str | None = None,
+        unavailable: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch distinct patient MRNs with radiology exams for Orthanc DICOM forwarding."""
+        unavail = unavailable if unavailable is not None else []
+        scope_sql, scope_params = self._scope_filter(
+            tgl1, tgl2, no_rawat, date_column="pr.tgl_periksa"
+        )
+        sql = (
+            "SELECT r.no_rkm_medis, MIN(r.no_rawat) AS no_rawat "
+            "FROM periksa_radiologi pr "
+            "INNER JOIN reg_periksa r ON r.no_rawat = pr.no_rawat "
+            f"WHERE {scope_sql} "
+            "GROUP BY r.no_rkm_medis"
+        )
+        return self._fetchall_safe(sql, scope_params, unavail, "periksa_radiologi")
+
     # --- Overview / Dashboard Counters ---
 
     def get_resource_status_summary(
@@ -1429,9 +1510,9 @@ class SatuSehatRepository(MobileJknRepository):
             (
                 "Observation (TTV Suhu)",
                 "satu_sehat_observationttvsuhu",
-                "SELECT COUNT(*) AS cnt FROM pemeriksaan_ralan pr INNER JOIN reg_periksa r ON r.no_rawat = pr.no_rawat WHERE pr.suhu_tubuh <> '' AND r.tgl_registrasi BETWEEN %s AND %s",
+                "SELECT ((SELECT COUNT(*) FROM pemeriksaan_ralan pr INNER JOIN reg_periksa r ON r.no_rawat = pr.no_rawat WHERE pr.suhu_tubuh <> '' AND r.tgl_registrasi BETWEEN %s AND %s) + (SELECT COUNT(*) FROM pemeriksaan_ranap pr INNER JOIN reg_periksa r ON r.no_rawat = pr.no_rawat WHERE pr.suhu_tubuh <> '' AND r.tgl_registrasi BETWEEN %s AND %s)) AS cnt",
                 "SELECT COUNT(*) AS cnt FROM satu_sehat_observationttvsuhu s INNER JOIN reg_periksa r ON r.no_rawat = s.no_rawat WHERE r.tgl_registrasi BETWEEN %s AND %s AND s.id_observation <> ''",
-                "SELECT COUNT(*) AS cnt FROM pemeriksaan_ralan pr INNER JOIN reg_periksa r ON r.no_rawat = pr.no_rawat INNER JOIN satu_sehat_encounter sse ON sse.no_rawat = r.no_rawat LEFT JOIN satu_sehat_observationttvsuhu s ON s.no_rawat = pr.no_rawat AND s.tgl_perawatan = pr.tgl_perawatan AND s.jam_rawat = pr.jam_rawat AND s.status = 'Ralan' WHERE pr.suhu_tubuh <> '' AND r.tgl_registrasi BETWEEN %s AND %s AND (s.id_observation IS NULL OR s.id_observation = '')",
+                "SELECT ((SELECT COUNT(*) FROM pemeriksaan_ralan pr INNER JOIN reg_periksa r ON r.no_rawat = pr.no_rawat INNER JOIN satu_sehat_encounter sse ON sse.no_rawat = r.no_rawat LEFT JOIN satu_sehat_observationttvsuhu s ON s.no_rawat = pr.no_rawat AND s.tgl_perawatan = pr.tgl_perawatan AND s.jam_rawat = pr.jam_rawat AND s.status = 'Ralan' WHERE pr.suhu_tubuh <> '' AND r.tgl_registrasi BETWEEN %s AND %s AND (s.id_observation IS NULL OR s.id_observation = '')) + (SELECT COUNT(*) FROM pemeriksaan_ranap pr INNER JOIN reg_periksa r ON r.no_rawat = pr.no_rawat INNER JOIN satu_sehat_encounter sse ON sse.no_rawat = r.no_rawat LEFT JOIN satu_sehat_observationttvsuhu s ON s.no_rawat = pr.no_rawat AND s.tgl_perawatan = pr.tgl_perawatan AND s.jam_rawat = pr.jam_rawat AND s.status = 'Ranap' WHERE pr.suhu_tubuh <> '' AND r.tgl_registrasi BETWEEN %s AND %s AND (s.id_observation IS NULL OR s.id_observation = ''))) AS cnt",
                 "Sebagian menunggu Encounter / NIK",
             ),
             (
@@ -1511,7 +1592,7 @@ class SatuSehatRepository(MobileJknRepository):
             (
                 "ClinicalImpression",
                 "satu_sehat_clinicalimpression",
-                "SELECT COUNT(*) AS cnt FROM pemeriksaan_ralan pem INNER JOIN reg_periksa r ON r.no_rawat = pem.no_rawat WHERE pem.penilaian <> '' AND r.tgl_registrasi BETWEEN %s AND %s",
+                "SELECT ((SELECT COUNT(*) FROM pemeriksaan_ralan pem INNER JOIN reg_periksa r ON r.no_rawat = pem.no_rawat WHERE pem.penilaian <> '' AND r.tgl_registrasi BETWEEN %s AND %s) + (SELECT COUNT(*) FROM pemeriksaan_ranap pem INNER JOIN reg_periksa r ON r.no_rawat = pem.no_rawat WHERE pem.penilaian <> '' AND r.tgl_registrasi BETWEEN %s AND %s)) AS cnt",
                 "SELECT COUNT(*) AS cnt FROM satu_sehat_clinicalimpression s INNER JOIN reg_periksa r ON r.no_rawat = s.no_rawat WHERE r.tgl_registrasi BETWEEN %s AND %s AND s.id_clinicalimpression <> ''",
                 None,
                 "",
@@ -1519,7 +1600,7 @@ class SatuSehatRepository(MobileJknRepository):
             (
                 "CarePlan",
                 "satu_sehat_careplan",
-                "SELECT COUNT(*) AS cnt FROM pemeriksaan_ralan pem INNER JOIN reg_periksa r ON r.no_rawat = pem.no_rawat WHERE pem.rtl <> '' AND r.tgl_registrasi BETWEEN %s AND %s",
+                "SELECT ((SELECT COUNT(*) FROM pemeriksaan_ralan pem INNER JOIN reg_periksa r ON r.no_rawat = pem.no_rawat WHERE pem.rtl <> '' AND r.tgl_registrasi BETWEEN %s AND %s) + (SELECT COUNT(*) FROM pemeriksaan_ranap pem INNER JOIN reg_periksa r ON r.no_rawat = pem.no_rawat WHERE pem.rtl <> '' AND r.tgl_registrasi BETWEEN %s AND %s)) AS cnt",
                 "SELECT COUNT(*) AS cnt FROM satu_sehat_careplan s INNER JOIN reg_periksa r ON r.no_rawat = s.no_rawat WHERE r.tgl_registrasi BETWEEN %s AND %s AND s.id_careplan <> ''",
                 None,
                 "",
@@ -1527,7 +1608,7 @@ class SatuSehatRepository(MobileJknRepository):
             (
                 "AllergyIntolerance",
                 "satu_sehat_allergy_intolerance",
-                "SELECT COUNT(*) AS cnt FROM pemeriksaan_ralan pem INNER JOIN reg_periksa r ON r.no_rawat = pem.no_rawat WHERE pem.alergi <> '' AND r.tgl_registrasi BETWEEN %s AND %s",
+                "SELECT ((SELECT COUNT(*) FROM pemeriksaan_ralan pem INNER JOIN reg_periksa r ON r.no_rawat = pem.no_rawat WHERE pem.alergi <> '' AND r.tgl_registrasi BETWEEN %s AND %s) + (SELECT COUNT(*) FROM pemeriksaan_ranap pem INNER JOIN reg_periksa r ON r.no_rawat = pem.no_rawat WHERE pem.alergi <> '' AND r.tgl_registrasi BETWEEN %s AND %s)) AS cnt",
                 "SELECT COUNT(*) AS cnt FROM satu_sehat_allergy_intolerance s INNER JOIN reg_periksa r ON r.no_rawat = s.no_rawat WHERE r.tgl_registrasi BETWEEN %s AND %s AND s.id_allergy_intolerance <> ''",
                 None,
                 "",
@@ -1548,18 +1629,28 @@ class SatuSehatRepository(MobileJknRepository):
                 None,
                 "",
             ),
+            (
+                "QuestionnaireResponse (Telaah Resep)",
+                "satu_sehat_questionresponse_telaah_farmasi",
+                "SELECT COUNT(*) AS cnt FROM telaah_farmasi tf INNER JOIN resep_obat ro ON ro.no_resep = tf.no_resep WHERE ro.tgl_peresepan BETWEEN %s AND %s",
+                "SELECT COUNT(*) AS cnt FROM satu_sehat_questionresponse_telaah_farmasi s INNER JOIN resep_obat ro ON ro.no_resep = s.no_resep WHERE ro.tgl_peresepan BETWEEN %s AND %s AND s.id_questionresponse <> ''",
+                None,
+                "",
+            ),
         ]
 
-        params = (d1, d2)
         items: list[dict[str, Any]] = []
         for resource, table, total_sql, sent_sql, ready_sql, note_hint in specs:
-            total = self._count_safe(total_sql, params)
-            sent = self._count_safe(sent_sql, params)
+            total_params = (d1, d2) * max(1, total_sql.count("%s") // 2)
+            sent_params = (d1, d2) * max(1, sent_sql.count("%s") // 2)
+            total = self._count_safe(total_sql, total_params)
+            sent = self._count_safe(sent_sql, sent_params)
             table_ready = total is not None and sent is not None
             pending = max(0, (total or 0) - (sent or 0)) if table_ready else 0
             ready = pending
             if table_ready and ready_sql and pending > 0:
-                ready_val = self._count_safe(ready_sql, params)
+                ready_params = (d1, d2) * max(1, ready_sql.count("%s") // 2)
+                ready_val = self._count_safe(ready_sql, ready_params)
                 if ready_val is not None:
                     ready = min(pending, max(0, ready_val))
             blocked = max(0, pending - ready) if table_ready else 0

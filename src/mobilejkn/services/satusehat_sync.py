@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from mobilejkn.satusehat.client import SatuSehatClient, SatuSehatResponse
+from mobilejkn.satusehat.orthanc_client import OrthancClient
 from mobilejkn.satusehat.repository import (
     TTV_SPECS,
     SatuSehatRepository,
@@ -1162,6 +1163,16 @@ def build_care_plan_payload(
     }
 
 
+def match_allergy_rule(
+    raw_alergi: Any, rules: list[dict[str, str]]
+) -> dict[str, str] | None:
+    """Return the first matching allergy mapping rule for free-text allergy input."""
+    text = str(raw_alergi or "").strip().lower()
+    if not text or not rules:
+        return None
+    return next((r for r in rules if r["keyword"] in text), None)
+
+
 def build_allergy_intolerance_payload(
     row: dict[str, Any],
     *,
@@ -1171,10 +1182,7 @@ def build_allergy_intolerance_payload(
     rules: list[dict[str, str]],
 ) -> dict[str, Any] | None:
     """Build FHIR R4 AllergyIntolerance payload if keyword matches loaded allergy rules."""
-    raw_alergi = str(row.get("alergi") or "").strip().lower()
-    if not raw_alergi or not rules:
-        return None
-    matched = next((r for r in rules if r["keyword"] in raw_alergi), None)
+    matched = match_allergy_rule(row.get("alergi"), rules)
     if matched is None:
         return None
     nm_pasien = str(row.get("nm_pasien") or "").strip()
@@ -1391,6 +1399,96 @@ def build_medication_statement_payload(
     }
 
 
+_TELAAH_IDENTITAS_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("no-rawat", "No. Rawat", "no_rawat"),
+    ("no-rm", "No. RM", "no_rkm_medis"),
+    ("no-resep", "No. Resep", "no_resep"),
+)
+
+_TELAAH_RESEP_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("tr-1-tepat-identifikasi-pasien", "1. Tepat Identifikasi Pasien", "resep_identifikasi_pasien"),
+    ("tr-1-tepat-identifikasi-pasien-ket", "Keterangan", "resep_ket_identifikasi_pasien"),
+    ("tr-2-tepat-obat", "2. Tepat Obat", "resep_tepat_obat"),
+    ("tr-2-tepat-obat-ket", "Keterangan", "resep_ket_tepat_obat"),
+    ("tr-3-tepat-dosis", "3. Tepat Dosis", "resep_tepat_dosis"),
+    ("tr-3-tepat-dosis-ket", "Keterangan", "resep_ket_tepat_dosis"),
+    ("tr-4-tepat-cara-pemberian", "4. Tepat Cara Pemberian", "resep_tepat_cara_pemberian"),
+    ("tr-4-tepat-cara-pemberian-ket", "Keterangan", "resep_ket_tepat_cara_pemberian"),
+    ("tr-5-tepat-waktu-pemberian", "5. Tepat Waktu Pemberian", "resep_tepat_waktu_pemberian"),
+    ("tr-5-tepat-waktu-pemberian-ket", "Keterangan", "resep_ket_tepat_waktu_pemberian"),
+    ("tr-6-duplikasi-obat", "6. Ada Tidak Duplikasi Obat", "resep_ada_tidak_duplikasi_obat"),
+    ("tr-6-duplikasi-obat-ket", "Keterangan", "resep_ket_ada_tidak_duplikasi_obat"),
+    ("tr-7-interaksi-obat", "7. Interaksi Obat", "resep_interaksi_obat"),
+    ("tr-7-interaksi-obat-ket", "Keterangan", "resep_ket_interaksi_obat"),
+    ("tr-8-kontra-indikasi-obat", "8. Kontra Indikasi Obat", "resep_kontra_indikasi_obat"),
+    ("tr-8-kontra-indikasi-obat-ket", "Keterangan", "resep_ket_kontra_indikasi_obat"),
+)
+
+_TELAAH_OBAT_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("to-1-tepat-pasien", "1. Tepat Pasien", "obat_tepat_pasien"),
+    ("to-2-tepat-obat", "2. Tepat Obat", "obat_tepat_obat"),
+    ("to-3-tepat-dosis", "3. Tepat Dosis", "obat_tepat_dosis"),
+    ("to-4-tepat-cara-pemberian", "4. Tepat Cara Pemberian", "obat_tepat_cara_pemberian"),
+    ("to-5-tepat-waktu-pemberian", "5. Tepat Waktu Pemberian", "obat_tepat_waktu_pemberian"),
+)
+
+
+def _qr_answer_items(
+    row: dict[str, Any], specs: tuple[tuple[str, str, str], ...]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "linkId": link_id,
+            "text": text,
+            "answer": [{"valueString": str(row.get(col) or "").strip()}],
+        }
+        for link_id, text, col in specs
+    ]
+
+
+def build_questionnaire_response_payload(
+    row: dict[str, Any],
+    *,
+    patient_id: str,
+    practitioner_id: str,
+) -> dict[str, Any] | None:
+    """Build FHIR R4 QuestionnaireResponse payload for pharmacy review (telaah_farmasi)."""
+    if not _is_valid_date(row.get("tgl_peresepan")):
+        return None
+    return {
+        "resourceType": "QuestionnaireResponse",
+        "status": "completed",
+        "authored": _fmt_iso_wib(row.get("tgl_peresepan"), row.get("jam_peresepan")),
+        "subject": {
+            "reference": f"Patient/{patient_id}",
+            "display": str(row.get("nm_pasien") or "").strip(),
+        },
+        "source": {"reference": f"Patient/{patient_id}"},
+        "encounter": {"reference": f"Encounter/{str(row.get('id_encounter') or '').strip()}"},
+        "author": {
+            "reference": f"Practitioner/{practitioner_id}",
+            "display": str(row.get("nama") or "").strip(),
+        },
+        "item": [
+            {
+                "linkId": "identitas",
+                "text": "Identitas",
+                "item": _qr_answer_items(row, _TELAAH_IDENTITAS_ITEMS),
+            },
+            {
+                "linkId": "telaah-resep",
+                "text": "Pengkajian Resep",
+                "item": _qr_answer_items(row, _TELAAH_RESEP_ITEMS),
+            },
+            {
+                "linkId": "telaah-obat",
+                "text": "Pengkajian Obat",
+                "item": _qr_answer_items(row, _TELAAH_OBAT_ITEMS),
+            },
+        ],
+    }
+
+
 class SatuSehatSyncEngine:
     """Orchestrates Stage-1 Kemenkes Satu Sehat core clinical FHIR sync."""
 
@@ -1405,9 +1503,11 @@ class SatuSehatSyncEngine:
         require_paid_for_encounter: bool = False,
         state_db_path: str | Path | None = None,
         allergy_mapping_path: str | Path | None = None,
+        orthanc_client: OrthancClient | None = None,
     ) -> None:
         self._repo = repo
         self._client = client
+        self._orthanc_client = orthanc_client
         self._organization_id = organization_id.strip()
         self._max_workers = max(1, min(16, int(max_workers)))
         self._sync_medication_master = bool(sync_medication_master)
@@ -1634,12 +1734,17 @@ class SatuSehatSyncEngine:
         summary: SatuSehatSyncSummary,
         skip_reasons: Counter[str],
         on_event: Callable[[SyncEvent], None] | None,
+        precheck_fn: Callable[[dict[str, Any]], str | None] | None = None,
     ) -> None:
-        """Shared pipeline for FHIR POST resources: resolve NIK -> build -> POST -> persist."""
+        """Shared pipeline for FHIR POST resources: precheck -> resolve NIK -> build -> POST -> persist."""
         if not rows:
             return
 
         def _work(row: dict[str, Any]) -> tuple[bool, bool, str, Any]:
+            if precheck_fn is not None:
+                pre_skip = precheck_fn(row)
+                if pre_skip:
+                    return (False, True, pre_skip, None)
             patient_id, practitioner_id, skip_reason = self._resolve_ids(
                 row, need_practitioner=need_practitioner
             )
@@ -1843,7 +1948,7 @@ class SatuSehatSyncEngine:
 
         self._run_batch(rows, _work, None, summary, "Medication", skip_reasons, on_event)
 
-    def _sync_radiology_pipeline(
+    def _sync_rad_service_requests(
         self,
         tgl1: date,
         tgl2: date,
@@ -1854,7 +1959,7 @@ class SatuSehatSyncEngine:
         skip_reasons: Counter[str],
         on_event: Callable[[SyncEvent], None] | None,
     ) -> None:
-        """Run Stage 2A Radiology chain: ServiceRequest -> Specimen -> Observation -> DiagnosticReport."""
+        """Send pending radiology ServiceRequest resources (used by both fast and full cycles)."""
         rad_label = lambda r: f"{str(r.get('noorder') or '').strip()}/{str(r.get('kd_jenis_prw') or '').strip()}"
         self._post_resource_batch(
             rows=self._repo.get_pending_rad_service_requests(
@@ -1877,6 +1982,29 @@ class SatuSehatSyncEngine:
                 rid,
             ),
             summary=summary,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
+
+    def _sync_radiology_pipeline(
+        self,
+        tgl1: date,
+        tgl2: date,
+        *,
+        no_rawat: str | None = None,
+        summary: SatuSehatSyncSummary,
+        unavailable: list[str],
+        skip_reasons: Counter[str],
+        on_event: Callable[[SyncEvent], None] | None,
+    ) -> None:
+        """Run Stage 2A Radiology chain: ServiceRequest -> Specimen -> Observation -> DiagnosticReport."""
+        rad_label = lambda r: f"{str(r.get('noorder') or '').strip()}/{str(r.get('kd_jenis_prw') or '').strip()}"
+        self._sync_rad_service_requests(
+            tgl1,
+            tgl2,
+            no_rawat=no_rawat,
+            summary=summary,
+            unavailable=unavailable,
             skip_reasons=skip_reasons,
             on_event=on_event,
         )
@@ -2065,6 +2193,59 @@ class SatuSehatSyncEngine:
             on_event=on_event,
         )
 
+    def _sync_dicom_router(
+        self,
+        tgl1: date,
+        tgl2: date,
+        *,
+        no_rawat: str | None = None,
+        summary: SatuSehatSyncSummary,
+        unavailable: list[str],
+        skip_reasons: Counter[str],
+        on_event: Callable[[SyncEvent], None] | None,
+    ) -> None:
+        """Forward radiology Orthanc studies to DICOMROUTER modality (Khanza kirimdicomrouter)."""
+        if self._orthanc_client is None or not self._orthanc_client.is_enabled():
+            return
+        rows = self._repo.get_radiology_patients_for_dicom(
+            tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+        )
+        for row in rows:
+            mrn = str(row.get("no_rkm_medis") or "").strip()
+            nr = str(row.get("no_rawat") or "").strip() or None
+            if not mrn:
+                continue
+            try:
+                studies = self._orthanc_client.find_studies(mrn, tgl1, tgl2)
+            except Exception as exc:
+                summary.processed += 1
+                summary.failed += 1
+                err = f"DicomRouter find {mrn} gagal: {exc}"
+                summary.errors.append(err)
+                self._emit(on_event, "warning", err, no_rawat=nr)
+                continue
+
+            study_ids = [str(s.get("ID") or "").strip() for s in studies if str(s.get("ID") or "").strip()]
+            if not study_ids:
+                summary.processed += 1
+                summary.skipped += 1
+                skip_reasons["Study DICOM tidak ditemukan di Orthanc"] += 1
+                continue
+
+            for study_id in study_ids:
+                summary.processed += 1
+                try:
+                    self._orthanc_client.send_study_to_modality(study_id)
+                except Exception as exc:
+                    summary.failed += 1
+                    err = f"DicomRouter store {mrn} ({study_id}) gagal: {exc}"
+                    summary.errors.append(err)
+                    self._emit(on_event, "warning", err, no_rawat=nr)
+                else:
+                    summary.succeeded += 1
+                    summary.by_resource["DicomRouter"] = summary.by_resource.get("DicomRouter", 0) + 1
+                    self._emit(on_event, "success", f"DicomRouter {mrn} -> study {study_id}", no_rawat=nr)
+
     def run_cycle(
         self,
         tgl1: date,
@@ -2119,6 +2300,17 @@ class SatuSehatSyncEngine:
                     tgl1,
                     tgl2,
                     radiology_only=True,
+                    summary=summary,
+                    unavailable=unavailable,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
+            )
+            _timed(
+                "ServiceRequestRadiologi",
+                lambda: self._sync_rad_service_requests(
+                    tgl1,
+                    tgl2,
                     summary=summary,
                     unavailable=unavailable,
                     skip_reasons=skip_reasons,
@@ -2378,6 +2570,11 @@ class SatuSehatSyncEngine:
                             fhir_path="/AllergyIntolerance",
                             resource_name="AllergyIntolerance",
                             need_practitioner=True,
+                            precheck_fn=lambda r: (
+                                None
+                                if match_allergy_rule(r.get("alergi"), self._allergy_rules) is not None
+                                else "Alergi belum cocok dengan mapping alergisatusehat.iyem"
+                            ),
                             payload_fn=lambda r, pid, drid: build_allergy_intolerance_payload(
                                 r,
                                 organization_id=self._organization_id,
@@ -2399,6 +2596,13 @@ class SatuSehatSyncEngine:
                         )
                         for st in ("Ralan", "Ranap")
                     ],
+                )
+            elif clean_nr:
+                self._emit(
+                    on_event,
+                    "info",
+                    "AllergyIntolerance dilewati karena file mapping alergisatusehat.iyem belum tersedia.",
+                    no_rawat=clean_nr,
                 )
             _timed(
                 "DietGizi",
@@ -2463,6 +2667,28 @@ class SatuSehatSyncEngine:
                     for rac in (False, True)
                 ],
             )
+            _timed(
+                "QuestionnaireResponse",
+                lambda: self._post_resource_batch(
+                    rows=self._repo.get_pending_questionnaire_responses(
+                        tgl1, tgl2, no_rawat=clean_nr, unavailable=unavailable
+                    ),
+                    fhir_path="/QuestionnaireResponse",
+                    resource_name="QuestionnaireResponse",
+                    need_practitioner=True,
+                    payload_fn=lambda r, pid, drid: build_questionnaire_response_payload(
+                        r, patient_id=pid, practitioner_id=drid
+                    ),
+                    label_fn=lambda r: f"{str(r.get('no_resep') or '').strip()}",
+                    save_fn=lambda r, rid: self._repo.save_questionnaire_response(
+                        str(r.get("no_resep") or "").strip(),
+                        rid,
+                    ),
+                    summary=summary,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
+            )
             # --- Stage 2A: Radiologi & Lab PK/MB ---
             _timed(
                 "Radiologi",
@@ -2481,6 +2707,19 @@ class SatuSehatSyncEngine:
                     phase_name,
                     lambda _lm=lab_mode: self._sync_lab_pipeline(
                         _lm,
+                        tgl1,
+                        tgl2,
+                        no_rawat=clean_nr,
+                        summary=summary,
+                        unavailable=unavailable,
+                        skip_reasons=skip_reasons,
+                        on_event=on_event,
+                    ),
+                )
+            if self._orthanc_client is not None and self._orthanc_client.is_enabled():
+                _timed(
+                    "DicomRouter",
+                    lambda: self._sync_dicom_router(
                         tgl1,
                         tgl2,
                         no_rawat=clean_nr,

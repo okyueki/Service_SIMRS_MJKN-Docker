@@ -18,6 +18,7 @@ from mobilejkn.config import AppConfig, SyncConfig
 from mobilejkn.db.connection import DatabaseManager
 from mobilejkn.db.repositories import MobileJknRepository
 from mobilejkn.satusehat.client import SatuSehatClient
+from mobilejkn.satusehat.orthanc_client import OrthancClient
 from mobilejkn.satusehat.repository import SatuSehatRepository
 from mobilejkn.services.aplicares_sync import AplicaresSyncEngine, AplicaresSyncSummary
 from mobilejkn.services.satusehat_sync import SatuSehatSyncEngine, SatuSehatSyncSummary
@@ -117,6 +118,7 @@ class SyncRunner:
         self._ss_db: DatabaseManager | None = DatabaseManager(config.database)
         self._ss_repo: SatuSehatRepository | None = SatuSehatRepository(self._ss_db)
         self._ss_client: SatuSehatClient | None = SatuSehatClient(config.satusehat)
+        self._orthanc_client: OrthancClient | None = OrthancClient(config.orthanc)
         state_db_path = config.satusehat.state_db_path.strip() or (
             "/app/data/satusehat_state.db" if Path("/app/data").is_dir() else ""
         )
@@ -129,6 +131,7 @@ class SyncRunner:
             require_paid_for_encounter=config.satusehat.require_paid_for_encounter,
             state_db_path=state_db_path or None,
             allergy_mapping_path=config.satusehat.allergy_mapping_path.strip() or None,
+            orthanc_client=self._orthanc_client,
         )
 
     def _has_satusehat_credentials(self) -> bool:
@@ -544,6 +547,7 @@ class SyncRunner:
             aplicares_client = self._aplicares_client
             ss_db = self._ss_db
             ss_client = self._ss_client
+            orthanc_client = self._orthanc_client
             ss_engine = self._ss_engine
             self._db = None
             self._client = None
@@ -554,8 +558,9 @@ class SyncRunner:
             self._ss_db = None
             self._ss_repo = None
             self._ss_client = None
+            self._orthanc_client = None
             self._ss_engine = None
-        for obj in (db, client, aplicares_client, ss_db, ss_client, ss_engine):
+        for obj in (db, client, aplicares_client, ss_db, ss_client, orthanc_client, ss_engine):
             if obj is not None:
                 with suppress(Exception):
                     obj.close()

@@ -46,6 +46,16 @@
     "allergy_mapping_path": "",
     "max_workers": 4
   },
+  "orthanc": {
+    "enabled": false,
+    "url": "",
+    "port": 8042,
+    "username": "",
+    "password": "",
+    "modality": "DICOMROUTER",
+    "timeout_seconds": 15,
+    "verify_ssl": false
+  },
   "sync": {
     "interval_minutes": 5,
     "trigger_second": 1,

@@ -8,6 +8,9 @@ services:
     restart: unless-stopped
     ports:
       - "5105:5105"
+    env_file:
+      - path: .env
+        required: false
     environment:
       TZ: "Asia/Jakarta"
       MJKN_CONFIG_PATH: "/app/config.json"

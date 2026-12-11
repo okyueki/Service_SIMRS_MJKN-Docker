@@ -184,6 +184,7 @@ cython_debug/
 config.json
 config.local.json
 *.local.json
+.env
 .env.*
 !.env.example
 *.pem
