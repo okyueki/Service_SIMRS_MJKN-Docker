@@ -48,6 +48,11 @@ class OrthancClient:
         """Return True when Orthanc sync is enabled and URL is configured."""
         return bool(self._config.enabled and self._config.url.strip())
 
+    @property
+    def modality(self) -> str:
+        """Return the configured target modality name."""
+        return (self._config.modality or "DICOMROUTER").strip() or "DICOMROUTER"
+
     def base_url(self) -> str:
         return _build_orthanc_base_url(self._config.url, self._config.port)
 
@@ -121,7 +126,7 @@ class OrthancClient:
         clean_id = study_id.strip()
         if not clean_id:
             raise ValueError("Study ID Orthanc kosong.")
-        target_modality = (modality or self._config.modality or "DICOMROUTER").strip()
+        target_modality = (modality or self.modality).strip()
         resp = self._get_session().post(
             f"{base}/modalities/{target_modality}/store",
             json=[clean_id],
@@ -154,7 +159,7 @@ class OrthancClient:
         except Exception as exc:
             return (False, str(exc))
 
-        target_modality = (self._config.modality or "DICOMROUTER").strip()
+        target_modality = self.modality
         try:
             mod_resp = self._get_session().get(
                 f"{base}/modalities",

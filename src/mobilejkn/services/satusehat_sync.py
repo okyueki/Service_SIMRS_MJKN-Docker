@@ -1514,6 +1514,8 @@ class SatuSehatSyncEngine:
         self._require_paid_for_encounter = bool(require_paid_for_encounter)
         self._state_lock = threading.Lock()
         self._state_db_conn: sqlite3.Connection | None = None
+        self._state_db_configured = bool(state_db_path)
+        self._sent_dicom_studies: set[str] = set()
         self._finished_encounters: set[str] = self._init_finished_state(state_db_path)
         self._allergy_rules: list[dict[str, str]] = load_allergy_rules(allergy_mapping_path)
         self._trace_lock = threading.Lock()
@@ -1524,9 +1526,10 @@ class SatuSehatSyncEngine:
         self._rate_limit_tripped = threading.Event()
 
     def _init_finished_state(self, state_db_path: str | Path | None) -> set[str]:
-        """Open optional local SQLite state DB and preload finished encounters."""
+        """Open optional local SQLite state DB and preload persistent sync state."""
         if not state_db_path:
             return set()
+        conn: sqlite3.Connection | None = None
         try:
             db_path = Path(state_db_path)
             db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1537,12 +1540,30 @@ class SatuSehatSyncEngine:
                 "id_encounter TEXT NOT NULL, "
                 "finished_at TEXT NOT NULL)"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS dicom_router_sent ("
+                "dedup_key TEXT PRIMARY KEY, "
+                "modality TEXT NOT NULL, "
+                "study_instance_uid TEXT NOT NULL DEFAULT '', "
+                "orthanc_study_id TEXT NOT NULL DEFAULT '', "
+                "sent_at TEXT NOT NULL)"
+            )
             conn.commit()
             rows = conn.execute("SELECT no_rawat FROM encounter_finished").fetchall()
+            dicom_rows = conn.execute("SELECT dedup_key FROM dicom_router_sent").fetchall()
+            self._sent_dicom_studies = {
+                str(r[0]).strip() for r in dicom_rows if r and str(r[0]).strip()
+            }
             self._state_db_conn = conn
             return {str(r[0]).strip() for r in rows if r and str(r[0]).strip()}
         except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             self._state_db_conn = None
+            self._sent_dicom_studies = set()
             return set()
 
     def _mark_encounter_finished(self, no_rawat: str, encounter_id: str) -> None:
@@ -1569,6 +1590,106 @@ class SatuSehatSyncEngine:
         """Return a snapshot copy of encounters confirmed finished via PUT."""
         with self._state_lock:
             return set(self._finished_encounters)
+
+    @staticmethod
+    def _dicom_study_identity(
+        modality: str, study: dict[str, Any]
+    ) -> tuple[str, str, tuple[str, ...]]:
+        """Return Orthanc ID, StudyInstanceUID, and stable dedup keys for a study.
+
+        StudyInstanceUID is the primary identity because it survives an Orthanc
+        database rebuild that changes Orthanc's internal Study ID. The Orthanc
+        ID is also recorded as a secondary key when both values are available,
+        so a later response missing the UID can still be recognised. If the
+        UID is unavailable, the Orthanc ID is the fallback identity.
+        """
+        study_id = str(study.get("ID") or "").strip()
+        main_tags = study.get("MainDicomTags")
+        study_uid = ""
+        if isinstance(main_tags, dict):
+            study_uid = str(main_tags.get("StudyInstanceUID") or "").strip()
+        if not study_uid:
+            study_uid = str(study.get("StudyInstanceUID") or "").strip()
+
+        clean_modality = modality.strip() or "DICOMROUTER"
+        keys: list[str] = []
+        if study_uid:
+            keys.append(f"{clean_modality}|uid:{study_uid}")
+        if study_id:
+            keys.append(f"{clean_modality}|orthanc:{study_id}")
+        return study_id, study_uid, tuple(keys)
+
+    def _is_dicom_study_sent(self, dedup_keys: tuple[str, ...]) -> bool:
+        with self._state_lock:
+            return any(key in self._sent_dicom_studies for key in dedup_keys)
+
+    def _mark_dicom_study_sent(
+        self,
+        *,
+        modality: str,
+        study_id: str,
+        study_uid: str,
+        dedup_keys: tuple[str, ...],
+    ) -> bool:
+        """Record a successfully forwarded study in memory and SQLite state.
+
+        Returns False only when a configured SQLite state DB could not be
+        written; the in-memory record still prevents resending until restart.
+        """
+        if not dedup_keys:
+            return False
+        sent_at = datetime.now().isoformat(timespec="seconds")
+        with self._state_lock:
+            self._sent_dicom_studies.update(dedup_keys)
+            if self._state_db_conn is None:
+                return not self._state_db_configured
+            try:
+                self._state_db_conn.executemany(
+                    "INSERT OR IGNORE INTO dicom_router_sent "
+                    "(dedup_key, modality, study_instance_uid, orthanc_study_id, sent_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (key, modality, study_uid, study_id, sent_at)
+                        for key in dedup_keys
+                    ],
+                )
+                self._state_db_conn.commit()
+            except Exception:
+                try:
+                    self._state_db_conn.rollback()
+                except Exception:
+                    pass
+                return False
+        return True
+
+    @staticmethod
+    def _validate_orthanc_store_response(result: Any) -> None:
+        """Raise when Orthanc reports that some instances failed to store.
+
+        OrthancClient returns ``{}`` for a successful HTTP response with an
+        empty/non-JSON body, preserving the previous behaviour for that case.
+        A JSON response containing FailedInstancesCount is authoritative: any
+        positive count means the study must not be marked as sent.
+        """
+        if not isinstance(result, dict):
+            raise RuntimeError("Respons Orthanc store tidak valid")
+        failed = result.get("FailedInstancesCount")
+        if failed is None:
+            return
+        try:
+            if isinstance(failed, bool):
+                raise ValueError("boolean is not a count")
+            failed_count = int(failed)
+            if isinstance(failed, float) and not failed.is_integer():
+                raise ValueError("count is not an integer")
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"FailedInstancesCount Orthanc tidak valid: {failed!r}"
+            ) from exc
+        if failed_count > 0:
+            raise RuntimeError(
+                f"Orthanc gagal mengirim {failed_count} instance ke DICOM Router"
+            )
 
     def close(self) -> None:
         """Close local state database connection if opened."""
@@ -2237,6 +2358,8 @@ class SatuSehatSyncEngine:
         rows = self._repo.get_radiology_patients_for_dicom(
             tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
         )
+        modality = self._orthanc_client.modality
+        attempted_keys: set[str] = set()
         for row in rows:
             mrn = str(row.get("no_rkm_medis") or "").strip()
             nr = str(row.get("no_rawat") or "").strip() or None
@@ -2262,26 +2385,88 @@ class SatuSehatSyncEngine:
                 self._emit(on_event, "warning", err, no_rawat=nr)
                 continue
 
-            study_ids = [str(s.get("ID") or "").strip() for s in studies if str(s.get("ID") or "").strip()]
-            if not study_ids:
+            identified_studies = [
+                identity
+                for identity in (
+                    self._dicom_study_identity(modality, study) for study in studies
+                )
+                if identity[0]
+            ]
+            if not identified_studies:
                 summary.processed += 1
                 summary.skipped += 1
                 skip_reasons["Study DICOM tidak ditemukan di Orthanc"] += 1
                 continue
 
-            for study_id in study_ids:
+            for study_id, study_uid, dedup_keys in identified_studies:
                 summary.processed += 1
+                if self._is_dicom_study_sent(dedup_keys):
+                    summary.skipped += 1
+                    skip_reasons["Study DICOM sudah pernah terkirim ke DICOM Router"] += 1
+                    continue
+                if any(key in attempted_keys for key in dedup_keys):
+                    summary.skipped += 1
+                    skip_reasons["Study DICOM duplikat dalam siklus yang sama"] += 1
+                    continue
+                attempted_keys.update(dedup_keys)
                 try:
-                    self._orthanc_client.send_study_to_modality(study_id)
+                    result = self._orthanc_client.send_study_to_modality(study_id)
+                    self._validate_orthanc_store_response(result)
                 except Exception as exc:
                     summary.failed += 1
                     err = f"DicomRouter store {mrn} ({study_id}) gagal: {exc}"
                     summary.errors.append(err)
                     self._emit(on_event, "warning", err, no_rawat=nr)
                 else:
+                    persisted = self._mark_dicom_study_sent(
+                        modality=modality,
+                        study_id=study_id,
+                        study_uid=study_uid,
+                        dedup_keys=dedup_keys,
+                    )
                     summary.succeeded += 1
                     summary.by_resource["DicomRouter"] = summary.by_resource.get("DicomRouter", 0) + 1
                     self._emit(on_event, "success", f"DicomRouter {mrn} -> study {study_id}", no_rawat=nr)
+                    if not persisted:
+                        self._emit(
+                            on_event,
+                            "warning",
+                            "DicomRouter terkirim, tetapi catatan anti-duplikasi "
+                            "gagal disimpan ke state DB; study dapat terkirim "
+                            "ulang setelah restart.",
+                            no_rawat=nr,
+                        )
+
+    def _run_dicom_router_phase(
+        self,
+        tgl1: date,
+        tgl2: date,
+        *,
+        no_rawat: str | None,
+        summary: SatuSehatSyncSummary,
+        unavailable: list[str],
+        skip_reasons: Counter[str],
+        on_event: Callable[[SyncEvent], None] | None,
+    ) -> None:
+        """Run DicomRouter once for a fast, full, or manual cycle.
+
+        This deliberately bypasses the SATUSEHAT HTTP 429 gate used by FHIR
+        phases: Orthanc forwarding is a separate local service and should not
+        be stopped by SATUSEHAT quota exhaustion.
+        """
+        if self._orthanc_client is None or not self._orthanc_client.is_enabled():
+            return
+        started = time.perf_counter()
+        self._sync_dicom_router(
+            tgl1,
+            tgl2,
+            no_rawat=no_rawat,
+            summary=summary,
+            unavailable=unavailable,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
+        summary.timings["DicomRouter"] = round(time.perf_counter() - started, 3)
 
     def run_cycle(
         self,
@@ -2362,6 +2547,15 @@ class SatuSehatSyncEngine:
                     skip_reasons=skip_reasons,
                     on_event=on_event,
                 ),
+            )
+            self._run_dicom_router_phase(
+                tgl1,
+                tgl2,
+                no_rawat=clean_nr,
+                summary=summary,
+                unavailable=unavailable,
+                skip_reasons=skip_reasons,
+                on_event=on_event,
             )
         else:
             if run_med_master and not clean_nr:
@@ -2762,19 +2956,15 @@ class SatuSehatSyncEngine:
                         on_event=on_event,
                     ),
                 )
-            if self._orthanc_client is not None and self._orthanc_client.is_enabled():
-                _timed(
-                    "DicomRouter",
-                    lambda: self._sync_dicom_router(
-                        tgl1,
-                        tgl2,
-                        no_rawat=clean_nr,
-                        summary=summary,
-                        unavailable=unavailable,
-                        skip_reasons=skip_reasons,
-                        on_event=on_event,
-                    ),
-                )
+            self._run_dicom_router_phase(
+                tgl1,
+                tgl2,
+                no_rawat=clean_nr,
+                summary=summary,
+                unavailable=unavailable,
+                skip_reasons=skip_reasons,
+                on_event=on_event,
+            )
 
         if self._is_rate_limit_tripped():
             self._emit(
