@@ -177,6 +177,7 @@
   });
 
   // Logs & filters
+  const categorySelect = document.getElementById("log-category-filter");
   const levelSelect = document.getElementById("log-level-filter");
   const errorsOnlyBtn = document.getElementById("log-errors-only-btn");
   const logSearch = document.getElementById("log-search-input");
@@ -189,7 +190,17 @@
     return `[${ts}] [${normLevel(entry.level)}] ${entry.message}`;
   }
 
+  function matchesCategory(entry) {
+    const mode = categorySelect ? categorySelect.value : "bpjs";
+    const cat = String(entry.category || "").toLowerCase();
+    if (mode === "ALL") return true;
+    if (mode === "bpjs") return cat !== "satusehat";
+    if (mode === "mjkn") return cat !== "satusehat" && cat !== "aplicares";
+    return cat === mode;
+  }
+
   function matchesLog(entry) {
+    if (!matchesCategory(entry)) return false;
     const target = levelSelect.value;
     if (target !== "ALL" && normLevel(entry.level) !== target) return false;
     const q = logSearch.value.trim().toLowerCase();
@@ -211,12 +222,19 @@
 
   function renderLogs() {
     if (state.activePage === "monitor") {
-      const filtered = state.logs.filter(matchesLog);
+      const categoryLogs = state.logs.filter(matchesCategory);
+      const filtered = categoryLogs.filter((entry) => {
+        const target = levelSelect.value;
+        if (target !== "ALL" && normLevel(entry.level) !== target) return false;
+        const q = logSearch.value.trim().toLowerCase();
+        if (q && !formatLogLine(entry).toLowerCase().includes(q)) return false;
+        return true;
+      });
       appendLogDom(logViewer, filtered);
       logCountLabel.textContent =
-        filtered.length === state.logs.length
-          ? `${state.logs.length} log`
-          : `${filtered.length} dari ${state.logs.length} log`;
+        filtered.length === categoryLogs.length
+          ? `${categoryLogs.length} log`
+          : `${filtered.length} dari ${categoryLogs.length} log`;
       if (autoScrollChk.checked) {
         logViewer.scrollTop = logViewer.scrollHeight;
       }
@@ -224,6 +242,9 @@
     renderSatuSehatLogs();
   }
 
+  if (categorySelect) {
+    categorySelect.addEventListener("change", renderLogs);
+  }
   levelSelect.addEventListener("change", () => {
     errorsOnlyBtn.classList.toggle("active", levelSelect.value === "ERROR");
     renderLogs();
@@ -354,7 +375,9 @@
             }
           }
           if (state.logs.length > 2000) {
-            state.logs = state.logs.slice(-2000);
+            const ssOnly = state.logs.filter((e) => String(e.category || "").toLowerCase() === "satusehat").slice(-2000);
+            const otherOnly = state.logs.filter((e) => String(e.category || "").toLowerCase() !== "satusehat").slice(-2000);
+            state.logs = [...otherOnly, ...ssOnly].sort((a, b) => a.seq - b.seq);
           }
           renderLogs();
         }
@@ -885,7 +908,22 @@
           ["Client Secret", cfg.satusehat.has_client_secret ? "Tersedia (tersembunyi)" : "Kosong"],
           ["Fast / Batch", `${cfg.satusehat.fast_interval_minutes} mnt / ${cfg.satusehat.batch_interval_minutes} mnt (Startup: ${cfg.satusehat.run_on_startup ? "Ya" : "Tidak"})`],
           ["Worker Pool", `${cfg.satusehat.max_workers} thread`],
+          ["Rate Limit", cfg.satusehat.max_requests_per_second > 0 ? `${cfg.satusehat.max_requests_per_second} req/detik` : "Tanpa batas"],
           ["Verify SSL", cfg.satusehat.verify_ssl ? "Ya" : "Tidak"],
+        ]);
+      }
+      if (cfg.orthanc) {
+        const rawOrthancUrl = String(cfg.orthanc.url || "").trim().replace(/\/+$/, "");
+        const orthancAddr = rawOrthancUrl
+          ? (/:\d+$/.test(rawOrthancUrl) ? rawOrthancUrl : `${rawOrthancUrl}:${cfg.orthanc.port}`)
+          : "Kosong";
+        fill("cfg-orthanc-list", [
+          ["Auto-Sync", cfg.orthanc.enabled ? "Aktif" : "Nonaktif"],
+          ["URL / Port", orthancAddr],
+          ["Username", cfg.orthanc.has_username ? "Tersedia (tersembunyi)" : "Kosong"],
+          ["Password", cfg.orthanc.has_password ? "Tersedia (tersembunyi)" : "Kosong"],
+          ["Modality", cfg.orthanc.modality || "DICOMROUTER"],
+          ["Verify SSL", cfg.orthanc.verify_ssl ? "Ya" : "Tidak"],
         ]);
       }
       fill("cfg-sync-list", [
@@ -921,6 +959,7 @@
   document.getElementById("diag-bpjs-btn").addEventListener("click", () => runDiag("/api/diagnostics/bpjs", "koneksi BPJS"));
   document.getElementById("diag-aplicares-btn").addEventListener("click", () => runDiag("/api/diagnostics/aplicares", "koneksi Aplicares"));
   document.getElementById("diag-satusehat-btn").addEventListener("click", () => runDiag("/api/diagnostics/satusehat", "koneksi Satu Sehat"));
+  document.getElementById("diag-orthanc-btn").addEventListener("click", () => runDiag("/api/diagnostics/orthanc", "koneksi Orthanc"));
   document.getElementById("diag-mapping-btn").addEventListener("click", () => runDiag("/api/diagnostics/mapping", "mapping DB"));
 
   // Server BPJS Panels (Dashboard, Pendaftaran, Jadwal HFIS)

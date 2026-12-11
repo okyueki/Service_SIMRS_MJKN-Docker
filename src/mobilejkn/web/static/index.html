@@ -137,6 +137,16 @@
             <div class="card console-shell">
               <div class="filter-row console-bar">
                 <div class="field-group">
+                  <label for="log-category-filter">Layanan</label>
+                  <select id="log-category-filter">
+                    <option value="bpjs" selected>Mobile JKN &amp; Aplicares</option>
+                    <option value="mjkn">Mobile JKN saja</option>
+                    <option value="aplicares">Aplicares saja</option>
+                    <option value="satusehat">Satu Sehat saja</option>
+                    <option value="ALL">Semua Service</option>
+                  </select>
+                </div>
+                <div class="field-group">
                   <label for="log-level-filter">Level</label>
                   <select id="log-level-filter">
                     <option value="ALL">ALL</option>
@@ -353,6 +363,7 @@
               <button id="diag-bpjs-btn" class="btn" type="button">Test Koneksi BPJS</button>
               <button id="diag-aplicares-btn" class="btn" type="button">Test Koneksi Aplicares</button>
               <button id="diag-satusehat-btn" class="btn" type="button">Test Koneksi Satu Sehat</button>
+              <button id="diag-orthanc-btn" class="btn" type="button">Test Koneksi Orthanc</button>
               <button id="diag-mapping-btn" class="btn btn-primary" type="button">Cek Mapping DB</button>
               <div class="spacer"></div>
               <span id="diag-status-label" class="hint">Konfigurasi dikelola via file mount / ENV Docker (read-only).</span>
@@ -376,6 +387,10 @@
               <div class="card section-box">
                 <h3>Kemenkes Satu Sehat (FHIR R4)</h3>
                 <dl id="cfg-satusehat-list" class="kv-list"></dl>
+              </div>
+              <div class="card section-box">
+                <h3>Orthanc PACS / DICOM Router</h3>
+                <dl id="cfg-orthanc-list" class="kv-list"></dl>
               </div>
               <div class="card section-box">
                 <h3>Jadwal Sinkronisasi &amp; Log</h3>

@@ -21,6 +21,7 @@ from mobilejkn.db.connection import DatabaseManager
 from mobilejkn.db.repositories import MobileJknRepository, format_mapping_diagnostics
 from mobilejkn.runner import SyncRunner
 from mobilejkn.satusehat.client import SatuSehatClient
+from mobilejkn.satusehat.orthanc_client import OrthancClient
 from mobilejkn.satusehat.repository import SatuSehatRepository
 from mobilejkn.services.aplicares_sync import (
     build_aplicares_bed_payload,
@@ -439,6 +440,16 @@ def diag_aplicares(runner: RunnerDep) -> dict[str, Any]:
 def diag_satusehat(runner: RunnerDep) -> dict[str, Any]:
     try:
         with closing(SatuSehatClient(runner.config.satusehat)) as client:
+            ok, msg = client.test_connection()
+    except Exception as exc:
+        ok, msg = False, str(exc)
+    return {"ok": ok, "message": msg, "detail": ""}
+
+
+@router.get("/api/diagnostics/orthanc")
+def diag_orthanc(runner: RunnerDep) -> dict[str, Any]:
+    try:
+        with closing(OrthancClient(runner.config.orthanc)) as client:
             ok, msg = client.test_connection()
     except Exception as exc:
         ok, msg = False, str(exc)

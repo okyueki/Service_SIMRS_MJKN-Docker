@@ -94,6 +94,54 @@ class SatuSehatClient:
         self._inflight_nik: dict[tuple[str, str], threading.Event] = {}
         self._nik_cache_max = 4096
 
+        self._rate_lock = threading.Lock()
+        self._next_request_at: float = 0.0
+        self._cooldown_until: float = 0.0
+        self._consecutive_429: int = 0
+
+    @property
+    def consecutive_429(self) -> int:
+        """Return count of consecutive post-retry HTTP 429 responses."""
+        with self._rate_lock:
+            return self._consecutive_429
+
+    def is_rate_limit_tripped(self, threshold: int = 3) -> bool:
+        """Return True once ``threshold`` consecutive post-retry HTTP 429 responses occurred."""
+        with self._rate_lock:
+            return self._consecutive_429 >= max(1, threshold)
+
+    def reset_rate_limit_streak(self) -> None:
+        """Reset consecutive HTTP 429 counter at the start of a new sync cycle."""
+        with self._rate_lock:
+            self._consecutive_429 = 0
+
+    def _wait_rate_slot(self) -> None:
+        """Space outbound FHIR calls across threads and honor shared 429 cooldowns."""
+        rps = max(0, int(getattr(self._config, "max_requests_per_second", 0) or 0))
+        with self._rate_lock:
+            now = self._monotonic()
+            base = max(now, self._cooldown_until)
+            if rps > 0:
+                interval = 1.0 / float(rps)
+                slot = max(base, self._next_request_at)
+                self._next_request_at = slot + interval
+            else:
+                slot = base
+            wait_seconds = slot - now
+        if wait_seconds > 0:
+            self._sleep(wait_seconds)
+
+    def _set_rate_cooldown(self, delay_seconds: float) -> None:
+        """Pause all worker threads together after receiving HTTP 429."""
+        if delay_seconds <= 0:
+            return
+        with self._rate_lock:
+            target = self._monotonic() + delay_seconds
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+            if target > self._next_request_at:
+                self._next_request_at = target
+
     def has_credentials(self) -> bool:
         """Return True when auth, FHIR URL, client_id, and client_secret are configured."""
         return bool(
@@ -201,9 +249,10 @@ class SatuSehatClient:
 
         token_retried = False
         attempt = 0
-        max_retries = 2
+        max_retries = 3
 
         while True:
+            self._wait_rate_slot()
             token = self.get_access_token()
             headers = {
                 "Accept": "application/json",
@@ -231,10 +280,17 @@ class SatuSehatClient:
                 attempt += 1
                 retry_after_raw = resp.headers.get("Retry-After", "")
                 try:
-                    delay = min(5.0, max(0.5, float(retry_after_raw)))
+                    delay = min(30.0, max(0.1, float(retry_after_raw)))
                 except (TypeError, ValueError):
-                    delay = min(4.0, 0.5 * (2 ** (attempt - 1)))
-                self._sleep(delay)
+                    delay = (
+                        min(30.0, 2.0 * (2 ** (attempt - 1)))
+                        if resp.status_code == 429
+                        else min(4.0, 0.5 * (2 ** (attempt - 1)))
+                    )
+                if resp.status_code == 429:
+                    self._set_rate_cooldown(delay)
+                else:
+                    self._sleep(delay)
                 continue
 
             text = getattr(resp, "text", "") or ""
@@ -245,6 +301,11 @@ class SatuSehatClient:
             parsed_dict = parsed if isinstance(parsed, dict) else {}
 
             ok = 200 <= resp.status_code < 300
+            with self._rate_lock:
+                if resp.status_code == 429:
+                    self._consecutive_429 += 1
+                elif ok:
+                    self._consecutive_429 = 0
             resource_id = str(parsed_dict.get("id") or "").strip() if ok else ""
             message = "OK" if ok else _extract_fhir_error(parsed_dict, resp.status_code, text)
             return SatuSehatResponse(

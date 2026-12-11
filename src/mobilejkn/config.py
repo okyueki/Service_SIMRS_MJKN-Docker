@@ -88,7 +88,8 @@ class SatuSehatConfig:
     require_paid_for_encounter: bool = False
     state_db_path: str = ""
     allergy_mapping_path: str = ""
-    max_workers: int = 4
+    max_workers: int = 2
+    max_requests_per_second: int = 4
 
 
 @dataclass
@@ -234,6 +235,11 @@ def validate_config(config: AppConfig) -> AppConfig:
         raise ConfigError(
             f"Invalid value for 'satusehat.max_workers': must be between 1 and 16, got {config.satusehat.max_workers}"
         )
+    if not (0 <= config.satusehat.max_requests_per_second <= 100):
+        raise ConfigError(
+            "Invalid value for 'satusehat.max_requests_per_second': must be between 0 and 100, "
+            f"got {config.satusehat.max_requests_per_second}"
+        )
     if not (1 <= config.orthanc.port <= 65535):
         raise ConfigError(
             f"Invalid value for 'orthanc.port': must be between 1 and 65535, got {config.orthanc.port}"
@@ -355,6 +361,7 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
         ("MJKN_SATUSEHAT_STATE_DB_PATH", satusehat, "state_db_path", str),
         ("MJKN_SATUSEHAT_ALLERGY_MAPPING_PATH", satusehat, "allergy_mapping_path", str),
         ("MJKN_SATUSEHAT_MAX_WORKERS", satusehat, "max_workers", int),
+        ("MJKN_SATUSEHAT_MAX_REQUESTS_PER_SECOND", satusehat, "max_requests_per_second", int),
         ("MJKN_ORTHANC_ENABLED", orthanc, "enabled", bool),
         ("MJKN_ORTHANC_URL", orthanc, "url", str),
         ("MJKN_ORTHANC_PORT", orthanc, "port", int),
@@ -464,6 +471,7 @@ def sanitize_config_for_display(config: AppConfig) -> dict[str, Any]:
             "state_db_path": config.satusehat.state_db_path,
             "allergy_mapping_path": config.satusehat.allergy_mapping_path,
             "max_workers": config.satusehat.max_workers,
+            "max_requests_per_second": config.satusehat.max_requests_per_second,
         },
         "orthanc": {
             "enabled": config.orthanc.enabled,

@@ -1456,7 +1456,8 @@ class SatuSehatRepository(MobileJknRepository):
             tgl1, tgl2, no_rawat, date_column="pr.tgl_periksa"
         )
         sql = (
-            "SELECT r.no_rkm_medis, MIN(r.no_rawat) AS no_rawat "
+            "SELECT r.no_rkm_medis, MIN(r.no_rawat) AS no_rawat, "
+            "MIN(pr.tgl_periksa) AS min_tgl, MAX(pr.tgl_periksa) AS max_tgl "
             "FROM periksa_radiologi pr "
             "INNER JOIN reg_periksa r ON r.no_rawat = pr.no_rawat "
             f"WHERE {scope_sql} "

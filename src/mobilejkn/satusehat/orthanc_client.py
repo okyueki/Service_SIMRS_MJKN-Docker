@@ -137,7 +137,7 @@ class OrthancClient:
             return {}
 
     def test_connection(self) -> tuple[bool, str]:
-        """Verify Orthanc REST API connectivity via ``GET /system``."""
+        """Verify Orthanc REST API connectivity via ``GET /system`` and check target modality."""
         base = self.base_url()
         if not base:
             return (False, "URL Orthanc belum diisi.")
@@ -151,6 +151,31 @@ class OrthancClient:
             resp.raise_for_status()
             data = resp.json()
             name = str(data.get("Name") or "Orthanc").strip() if isinstance(data, dict) else "Orthanc"
-            return (True, f"Koneksi Orthanc berhasil ({name}).")
         except Exception as exc:
             return (False, str(exc))
+
+        target_modality = (self._config.modality or "DICOMROUTER").strip()
+        try:
+            mod_resp = self._get_session().get(
+                f"{base}/modalities",
+                auth=self._auth(),
+                timeout=self._config.timeout_seconds,
+                verify=self._config.verify_ssl,
+            )
+            mod_resp.raise_for_status()
+            mods = mod_resp.json()
+            if isinstance(mods, list):
+                mod_names = {str(m).strip() for m in mods if str(m).strip()}
+                if target_modality in mod_names:
+                    return (
+                        True,
+                        f"Koneksi Orthanc berhasil ({name}, modality '{target_modality}' terdaftar).",
+                    )
+                avail = ", ".join(sorted(mod_names)) or "(kosong)"
+                return (
+                    False,
+                    f"Koneksi Orthanc berhasil ({name}), tetapi modality '{target_modality}' belum terdaftar (tersedia: {avail}).",
+                )
+        except Exception:
+            pass
+        return (True, f"Koneksi Orthanc berhasil ({name}).")

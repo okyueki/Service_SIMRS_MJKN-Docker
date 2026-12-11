@@ -99,6 +99,9 @@ class SyncRunner:
         self._logs: deque[dict[str, Any]] = deque(
             maxlen=max(1, int(config.ui.max_log_lines))
         )
+        self._ss_logs: deque[dict[str, Any]] = deque(
+            maxlen=max(1, int(config.ui.max_log_lines))
+        )
         self._log_seq = 0
         self._state_seq = 0
 
@@ -161,13 +164,17 @@ class SyncRunner:
         }.get(lvl, logger.info)
         log_fn("[%s] %s", event.category, event.message)
 
+        cat = (event.category or "").strip().lower()
         keys = [k.strip() for k in (event.no_rawat, event.kodebooking) if k and k.strip()]
         with self._lock:
             self._log_seq += 1
             entry = _serialize_event(self._log_seq, event)
-            self._logs.append(entry)
+            if cat == "satusehat":
+                self._ss_logs.append(entry)
+            else:
+                self._logs.append(entry)
 
-            if keys:
+            if keys and cat != "satusehat":
                 if lvl == "success":
                     for key in keys:
                         self._sync_notes.pop(key, None)
@@ -182,6 +189,7 @@ class SyncRunner:
         """Clear stored in-memory log lines."""
         with self._lock:
             self._logs.clear()
+            self._ss_logs.clear()
             self._bump_state_locked()
 
     def check_db_connection(self) -> tuple[bool, str]:
@@ -621,15 +629,16 @@ class SyncRunner:
                 "last_satusehat_summary": satusehat_dict,
                 "state_seq": self._state_seq,
                 "log_seq": self._log_seq,
-                "log_count": len(self._logs),
+                "log_count": len(self._logs) + len(self._ss_logs),
             }
 
     def get_logs(self, *, after_seq: int = 0) -> list[dict[str, Any]]:
         """Return buffered log entries with ``seq > after_seq``."""
         with self._lock:
+            merged = sorted((*self._logs, *self._ss_logs), key=lambda item: item["seq"])
             if after_seq <= 0:
-                return list(self._logs)
-            return [item for item in self._logs if item["seq"] > after_seq]
+                return merged
+            return [item for item in merged if item["seq"] > after_seq]
 
     def _wait_next_tick(self, wake_event: threading.Event, now: datetime) -> bool:
         """Sleep until next whole second or wakeup; return True when stop is requested."""

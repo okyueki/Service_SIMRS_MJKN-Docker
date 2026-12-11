@@ -1520,6 +1520,8 @@ class SatuSehatSyncEngine:
         self._trace_seq = 0
         self._recent_traces: deque[dict[str, Any]] = deque(maxlen=100)
         self._failed_traces: deque[dict[str, Any]] = deque(maxlen=100)
+        self._consecutive_429 = 0
+        self._rate_limit_tripped = threading.Event()
 
     def _init_finished_state(self, state_db_path: str | Path | None) -> set[str]:
         """Open optional local SQLite state DB and preload finished encounters."""
@@ -1609,6 +1611,12 @@ class SatuSehatSyncEngine:
             self._recent_traces.append(entry)
             if not resp.ok:
                 self._failed_traces.append(entry)
+            if resp.status_code == 429:
+                self._consecutive_429 += 1
+                if self._consecutive_429 >= 3:
+                    self._rate_limit_tripped.set()
+            elif resp.ok:
+                self._consecutive_429 = 0
         if summary is not None and len(summary.traces) < 100:
             summary.traces.append(entry)
         return entry
@@ -1652,6 +1660,15 @@ class SatuSehatSyncEngine:
                 )
             )
 
+    def _is_rate_limit_tripped(self) -> bool:
+        if self._rate_limit_tripped.is_set():
+            return True
+        fn = getattr(self._client, "is_rate_limit_tripped", None)
+        if callable(fn) and fn():
+            self._rate_limit_tripped.set()
+            return True
+        return False
+
     def _run_batch(
         self,
         rows: list[dict[str, Any]],
@@ -1663,11 +1680,17 @@ class SatuSehatSyncEngine:
         on_event: Callable[[SyncEvent], None] | None,
     ) -> None:
         """Execute HTTP work concurrently while keeping MySQL writes on the coordinator thread."""
-        if not rows:
+        if not rows or self._is_rate_limit_tripped():
             return
+
+        def _guarded_worker(row: dict[str, Any]) -> tuple[bool, bool, str, Any]:
+            if self._is_rate_limit_tripped():
+                return (False, True, "Dihentikan sementara (HTTP 429 kuota penuh)", None)
+            return worker_fn(row)
+
         workers = min(self._max_workers, len(rows))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_map = {pool.submit(worker_fn, row): row for row in rows}
+            future_map = {pool.submit(_guarded_worker, row): row for row in rows}
             for fut in as_completed(future_map):
                 row = future_map[fut]
                 summary.processed += 1
@@ -1712,12 +1735,16 @@ class SatuSehatSyncEngine:
 
         patient_id = self._client.lookup_patient_id(nik_pasien)
         if not patient_id:
+            if getattr(self._client, "consecutive_429", 0) > 0:
+                return ("", "", "Lookup NIK Patient gagal (HTTP 429 rate limit)")
             return ("", "", "Patient IHS ID tidak ditemukan untuk NIK")
 
         practitioner_id = ""
         if need_practitioner:
             practitioner_id = self._client.lookup_practitioner_id(nik_praktisi)
             if not practitioner_id:
+                if getattr(self._client, "consecutive_429", 0) > 0:
+                    return ("", "", "Lookup NIK Practitioner gagal (HTTP 429 rate limit)")
                 return ("", "", "Practitioner IHS ID tidak ditemukan untuk NIK")
         return (patient_id, practitioner_id, None)
 
@@ -2215,8 +2242,18 @@ class SatuSehatSyncEngine:
             nr = str(row.get("no_rawat") or "").strip() or None
             if not mrn:
                 continue
+            find_t1, find_t2 = tgl1, tgl2
+            if no_rawat:
+                min_key = fmt_date_key(row.get("min_tgl"))
+                max_key = fmt_date_key(row.get("max_tgl"))
+                if min_key and max_key:
+                    try:
+                        find_t1 = date.fromisoformat(min_key)
+                        find_t2 = date.fromisoformat(max_key)
+                    except ValueError:
+                        pass
             try:
-                studies = self._orthanc_client.find_studies(mrn, tgl1, tgl2)
+                studies = self._orthanc_client.find_studies(mrn, find_t1, find_t2)
             except Exception as exc:
                 summary.processed += 1
                 summary.failed += 1
@@ -2288,7 +2325,16 @@ class SatuSehatSyncEngine:
             no_rawat=clean_nr,
         )
 
+        with self._trace_lock:
+            self._consecutive_429 = 0
+            self._rate_limit_tripped.clear()
+        reset_fn = getattr(self._client, "reset_rate_limit_streak", None)
+        if callable(reset_fn):
+            reset_fn()
+
         def _timed(phase: str, fn: Callable[[], None]) -> None:
+            if self._is_rate_limit_tripped():
+                return
             t_start = time.perf_counter()
             fn()
             summary.timings[phase] = round(time.perf_counter() - t_start, 3)
@@ -2730,6 +2776,13 @@ class SatuSehatSyncEngine:
                     ),
                 )
 
+        if self._is_rate_limit_tripped():
+            self._emit(
+                on_event,
+                "warning",
+                "Kuota API Satu Sehat penuh (HTTP 429 berturut-turut); sisa sinkronisasi di siklus ini dihentikan sementara.",
+                no_rawat=clean_nr,
+            )
         if unavailable:
             self._emit(
                 on_event,

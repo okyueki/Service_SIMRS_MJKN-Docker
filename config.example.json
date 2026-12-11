@@ -44,7 +44,8 @@
     "require_paid_for_encounter": false,
     "state_db_path": "",
     "allergy_mapping_path": "",
-    "max_workers": 4
+    "max_workers": 2,
+    "max_requests_per_second": 4
   },
   "orthanc": {
     "enabled": false,
