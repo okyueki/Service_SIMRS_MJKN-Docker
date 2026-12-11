@@ -197,3 +197,5 @@ config.local.json
 KatalogWSBPJSKesehatanTrustMark.html
 referensi/
 /tests
+/data/
+*.sqlite3

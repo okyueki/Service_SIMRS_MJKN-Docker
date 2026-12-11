@@ -73,7 +73,7 @@ class AplicaresConfig:
 class SatuSehatConfig:
     """Kemenkes Satu Sehat (FHIR R4) credentials and isolated sync settings."""
 
-    enabled: bool = False
+    enabled: bool = True
     auth_url: str = "https://api-satusehat-stg.dto.kemkes.go.id/oauth2/v1"
     fhir_url: str = "https://api-satusehat-stg.dto.kemkes.go.id/fhir-r4/v1"
     organization_id: str = ""
@@ -83,6 +83,11 @@ class SatuSehatConfig:
     verify_ssl: bool = True
     fast_interval_minutes: int = 4
     batch_interval_minutes: int = 240
+    run_on_startup: bool = True
+    sync_medication_master: bool = False
+    require_paid_for_encounter: bool = False
+    state_db_path: str = ""
+    allergy_mapping_path: str = ""
     max_workers: int = 4
 
 
@@ -317,6 +322,11 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
         ("MJKN_SATUSEHAT_VERIFY_SSL", satusehat, "verify_ssl", bool),
         ("MJKN_SATUSEHAT_FAST_INTERVAL_MINUTES", satusehat, "fast_interval_minutes", int),
         ("MJKN_SATUSEHAT_BATCH_INTERVAL_MINUTES", satusehat, "batch_interval_minutes", int),
+        ("MJKN_SATUSEHAT_RUN_ON_STARTUP", satusehat, "run_on_startup", bool),
+        ("MJKN_SATUSEHAT_SYNC_MEDICATION_MASTER", satusehat, "sync_medication_master", bool),
+        ("MJKN_SATUSEHAT_REQUIRE_PAID_FOR_ENCOUNTER", satusehat, "require_paid_for_encounter", bool),
+        ("MJKN_SATUSEHAT_STATE_DB_PATH", satusehat, "state_db_path", str),
+        ("MJKN_SATUSEHAT_ALLERGY_MAPPING_PATH", satusehat, "allergy_mapping_path", str),
         ("MJKN_SATUSEHAT_MAX_WORKERS", satusehat, "max_workers", int),
         ("MJKN_SYNC_INTERVAL_MINUTES", sync, "interval_minutes", int),
         ("MJKN_SYNC_TRIGGER_SECOND", sync, "trigger_second", int),
@@ -412,6 +422,11 @@ def sanitize_config_for_display(config: AppConfig) -> dict[str, Any]:
             "verify_ssl": config.satusehat.verify_ssl,
             "fast_interval_minutes": config.satusehat.fast_interval_minutes,
             "batch_interval_minutes": config.satusehat.batch_interval_minutes,
+            "run_on_startup": config.satusehat.run_on_startup,
+            "sync_medication_master": config.satusehat.sync_medication_master,
+            "require_paid_for_encounter": config.satusehat.require_paid_for_encounter,
+            "state_db_path": config.satusehat.state_db_path,
+            "allergy_mapping_path": config.satusehat.allergy_mapping_path,
             "max_workers": config.satusehat.max_workers,
         },
         "sync": asdict(config.sync),

@@ -8,6 +8,7 @@ from contextlib import suppress
 from dataclasses import asdict
 from datetime import date, datetime
 import logging
+from pathlib import Path
 import threading
 from typing import Any
 
@@ -78,6 +79,9 @@ class SyncRunner:
         self._last_aplicares_tick: datetime | None = None
         self._last_ss_fast_tick: datetime | None = None
         self._last_ss_batch_tick: datetime | None = None
+        self._ss_manual_request: tuple[bool, date | None, date | None] | None = None
+        self._ss_manual_pending = False
+        self._ss_countdown_seconds = 0
         self._last_daily_reset_date: date | None = None
 
         self._status = "Nonaktif"
@@ -113,12 +117,23 @@ class SyncRunner:
         self._ss_db: DatabaseManager | None = DatabaseManager(config.database)
         self._ss_repo: SatuSehatRepository | None = SatuSehatRepository(self._ss_db)
         self._ss_client: SatuSehatClient | None = SatuSehatClient(config.satusehat)
+        state_db_path = config.satusehat.state_db_path.strip() or (
+            "/app/data/satusehat_state.db" if Path("/app/data").is_dir() else ""
+        )
         self._ss_engine: SatuSehatSyncEngine | None = SatuSehatSyncEngine(
             self._ss_repo,
             self._ss_client,
             organization_id=config.satusehat.organization_id,
             max_workers=config.satusehat.max_workers,
+            sync_medication_master=config.satusehat.sync_medication_master,
+            require_paid_for_encounter=config.satusehat.require_paid_for_encounter,
+            state_db_path=state_db_path or None,
+            allergy_mapping_path=config.satusehat.allergy_mapping_path.strip() or None,
         )
+
+    def _has_satusehat_credentials(self) -> bool:
+        ss = self._config.satusehat
+        return bool(ss.organization_id.strip() and ss.client_id.strip() and ss.client_secret.strip())
 
     @property
     def config(self) -> AppConfig:
@@ -299,6 +314,7 @@ class SyncRunner:
         fast_only: bool = False,
         tanggal1: date | None = None,
         tanggal2: date | None = None,
+        no_rawat: str | None = None,
     ) -> SatuSehatSyncSummary | None:
         """Execute one isolated Satu Sehat FHIR sync cycle if not already running."""
         with self._ss_lock:
@@ -330,6 +346,7 @@ class SyncRunner:
                     t1,
                     t2,
                     fast_only=fast_only,
+                    no_rawat=no_rawat,
                     on_event=self.record_sync_event,
                 )
                 with self._lock:
@@ -350,7 +367,50 @@ class SyncRunner:
             finally:
                 with self._lock:
                     self._is_satusehat_syncing = False
+                    self._ss_manual_pending = False
                     self._bump_state_locked()
+
+    def trigger_manual_satusehat_sync(
+        self,
+        *,
+        fast_only: bool = False,
+        tanggal1: date | None = None,
+        tanggal2: date | None = None,
+    ) -> bool:
+        """Queue an asynchronous Satu Sehat sync without blocking the HTTP request thread."""
+        with self._lock:
+            if (
+                self._is_satusehat_syncing
+                or self._ss_manual_pending
+                or self._ss_manual_request is not None
+            ):
+                skip_event = SyncEvent(
+                    level="warning",
+                    message="Sinkronisasi Satu Sehat masih berjalan, trigger dilewati.",
+                    timestamp=self._now_provider(),
+                    category="satusehat",
+                )
+            else:
+                ss_alive = self._ss_thread is not None and self._ss_thread.is_alive()
+                if ss_alive:
+                    self._ss_manual_request = (fast_only, tanggal1, tanggal2)
+                    self._ss_wake_event.set()
+                    return True
+                self._ss_manual_pending = True
+                skip_event = None
+
+        if skip_event is not None:
+            self.record_sync_event(skip_event)
+            return False
+
+        t = threading.Thread(
+            target=self.run_satusehat_cycle,
+            kwargs={"fast_only": fast_only, "tanggal1": tanggal1, "tanggal2": tanggal2},
+            name="satusehat-manual-once",
+            daemon=True,
+        )
+        t.start()
+        return True
 
     def trigger_manual_sync(self) -> bool:
         """Request an immediate sync cycle unless already syncing. Returns True if queued."""
@@ -388,6 +448,31 @@ class SyncRunner:
         with self._lock:
             return (self._tanggal1, self._tanggal2)
 
+    def get_satusehat_traces(
+        self,
+        *,
+        errors_only: bool = False,
+        no_rawat: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return recent or failed Satu Sehat FHIR Request/Response JSON traces."""
+        with self._lock:
+            engine = self._ss_engine
+        if engine is None:
+            return []
+        return engine.get_traces(
+            errors_only=errors_only, no_rawat=no_rawat, limit=limit
+        )
+
+    def get_satusehat_finished_encounters(self) -> set[str]:
+        """Return encounter visit keys confirmed finished via PUT."""
+        with self._lock:
+            engine = self._ss_engine
+        if engine is None:
+            return set()
+        fn = getattr(engine, "get_finished_encounters", None)
+        return fn() if callable(fn) else set()
+
     def get_sync_notes(self) -> dict[str, str]:
         with self._lock:
             return dict(self._sync_notes)
@@ -405,7 +490,7 @@ class SyncRunner:
                 )
                 self._thread.start()
 
-            if self._config.satusehat.enabled and (
+            if self._config.satusehat.enabled and self._has_satusehat_credentials() and (
                 self._ss_thread is None or not self._ss_thread.is_alive()
             ):
                 self._stop_requested = False
@@ -459,6 +544,7 @@ class SyncRunner:
             aplicares_client = self._aplicares_client
             ss_db = self._ss_db
             ss_client = self._ss_client
+            ss_engine = self._ss_engine
             self._db = None
             self._client = None
             self._aplicares_client = None
@@ -469,7 +555,7 @@ class SyncRunner:
             self._ss_repo = None
             self._ss_client = None
             self._ss_engine = None
-        for obj in (db, client, aplicares_client, ss_db, ss_client):
+        for obj in (db, client, aplicares_client, ss_db, ss_client, ss_engine):
             if obj is not None:
                 with suppress(Exception):
                     obj.close()
@@ -484,7 +570,11 @@ class SyncRunner:
                 else None
             )
             satusehat_dict = (
-                asdict(self._last_satusehat_summary)
+                {
+                    k: v
+                    for k, v in asdict(self._last_satusehat_summary).items()
+                    if k != "traces"
+                }
                 if self._last_satusehat_summary is not None
                 else None
             )
@@ -496,6 +586,10 @@ class SyncRunner:
                 "is_satusehat_syncing": self._is_satusehat_syncing,
                 "aplicares_enabled": self._config.aplicares.enabled,
                 "satusehat_enabled": self._config.satusehat.enabled,
+                "satusehat_active": (
+                    self._config.satusehat.enabled and self._has_satusehat_credentials()
+                ),
+                "satusehat_countdown_seconds": self._ss_countdown_seconds,
                 "countdown_seconds": self._countdown_seconds,
                 "tanggal1": self._tanggal1.isoformat(),
                 "tanggal2": self._tanggal2.isoformat(),
@@ -531,6 +625,14 @@ class SyncRunner:
             if after_seq <= 0:
                 return list(self._logs)
             return [item for item in self._logs if item["seq"] > after_seq]
+
+    def _wait_next_tick(self, wake_event: threading.Event, now: datetime) -> bool:
+        """Sleep until next whole second or wakeup; return True when stop is requested."""
+        wait_seconds = max(0.05, 1.0 - (now.microsecond / 1_000_000.0))
+        wake_event.wait(timeout=wait_seconds)
+        with self._lock:
+            wake_event.clear()
+            return self._stop_requested
 
     def _run_loop(self) -> None:
         with self._lock:
@@ -608,12 +710,8 @@ class SyncRunner:
                             self._last_aplicares_tick = ap_tick
                             self.run_aplicares_cycle()
 
-                wait_seconds = max(0.05, 1.0 - (now.microsecond / 1_000_000.0))
-                self._wake_event.wait(timeout=wait_seconds)
-                with self._lock:
-                    self._wake_event.clear()
-                    if self._stop_requested:
-                        break
+                if self._wait_next_tick(self._wake_event, now):
+                    break
         finally:
             self.close_resources()
             with self._lock:
@@ -621,6 +719,11 @@ class SyncRunner:
                 self._bump_state_locked()
 
     def _run_satusehat_loop(self) -> None:
+        startup_pending = bool(
+            self._config.satusehat.enabled
+            and self._config.satusehat.run_on_startup
+            and self._has_satusehat_credentials()
+        )
         while True:
             with self._lock:
                 if self._stop_requested:
@@ -628,20 +731,35 @@ class SyncRunner:
                 paused = self._paused
                 sync_cfg = self._config.sync
                 ss_cfg = self._config.satusehat
+                manual_req = self._ss_manual_request
+                self._ss_manual_request = None
 
             now = self._now_provider()
-            if ss_cfg.enabled and not paused:
-                tick_sec = now.replace(microsecond=0)
-                batch_cfg = SyncConfig(
-                    interval_minutes=ss_cfg.batch_interval_minutes,
-                    trigger_second=sync_cfg.trigger_second,
-                    daily_reset_time=sync_cfg.daily_reset_time,
-                )
-                fast_cfg = SyncConfig(
-                    interval_minutes=ss_cfg.fast_interval_minutes,
-                    trigger_second=sync_cfg.trigger_second,
-                    daily_reset_time=sync_cfg.daily_reset_time,
-                )
+            batch_cfg = SyncConfig(
+                interval_minutes=ss_cfg.batch_interval_minutes,
+                trigger_second=sync_cfg.trigger_second,
+                daily_reset_time=sync_cfg.daily_reset_time,
+            )
+            fast_cfg = SyncConfig(
+                interval_minutes=ss_cfg.fast_interval_minutes,
+                trigger_second=sync_cfg.trigger_second,
+                daily_reset_time=sync_cfg.daily_reset_time,
+            )
+            next_ss_sec = seconds_until_next_sync(now, batch_cfg)
+            with self._lock:
+                if self._ss_countdown_seconds != next_ss_sec:
+                    self._ss_countdown_seconds = next_ss_sec
+                    self._bump_state_locked()
+
+            tick_sec = now.replace(microsecond=0)
+            if manual_req is not None:
+                m_fast, m_t1, m_t2 = manual_req
+                self.run_satusehat_cycle(fast_only=m_fast, tanggal1=m_t1, tanggal2=m_t2)
+            elif startup_pending and not paused:
+                startup_pending = False
+                self._last_ss_batch_tick = tick_sec
+                self.run_satusehat_cycle(fast_only=False)
+            elif ss_cfg.enabled and not paused and self._has_satusehat_credentials():
                 if should_trigger_sync(now, batch_cfg) and self._last_ss_batch_tick != tick_sec:
                     self._last_ss_batch_tick = tick_sec
                     self.run_satusehat_cycle(fast_only=False)
@@ -649,9 +767,5 @@ class SyncRunner:
                     self._last_ss_fast_tick = tick_sec
                     self.run_satusehat_cycle(fast_only=True)
 
-            wait_seconds = max(0.05, 1.0 - (now.microsecond / 1_000_000.0))
-            self._ss_wake_event.wait(timeout=wait_seconds)
-            with self._lock:
-                self._ss_wake_event.clear()
-                if self._stop_requested:
-                    break
+            if self._wait_next_tick(self._ss_wake_event, now):
+                break

@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+from collections import Counter, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime
+import json
+from pathlib import Path
 import re
+import sqlite3
+import threading
+import time
 from typing import Any
 
 from mobilejkn.satusehat.client import SatuSehatClient, SatuSehatResponse
-from mobilejkn.satusehat.repository import TTV_SPECS, SatuSehatRepository, VitalSignSpec
+from mobilejkn.satusehat.repository import (
+    TTV_SPECS,
+    SatuSehatRepository,
+    VitalSignSpec,
+    fmt_date_key,
+    fmt_time_key,
+)
 from mobilejkn.services.sync_engine import SyncEvent
 
 _KESADARAN_MAP = {
@@ -20,11 +32,12 @@ _KESADARAN_MAP = {
     "Coma": "Unresponsive",
 }
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+_TTV_BY_KEY: dict[str, VitalSignSpec] = {spec.key: spec for spec in TTV_SPECS}
 
 
 @dataclass
 class SatuSehatSyncSummary:
-    """Outcome counters for one Satu Sehat sync cycle."""
+    """Outcome counters and per-phase durations for one Satu Sehat sync cycle."""
 
     mode: str = "full"
     processed: int = 0
@@ -32,37 +45,98 @@ class SatuSehatSyncSummary:
     failed: int = 0
     skipped: int = 0
     by_resource: dict[str, int] = field(default_factory=dict)
+    timings: dict[str, float] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
-
-
-def _fmt_date(value: Any) -> str:
-    if isinstance(value, datetime):
-        return value.date().isoformat()
-    if isinstance(value, date):
-        return value.isoformat()
-    text = str(value or "").strip()
-    return text[:10] if len(text) >= 10 else text
-
-
-def _fmt_time(value: Any) -> str:
-    if isinstance(value, timedelta):
-        total = max(0, int(value.total_seconds()))
-        h = (total // 3600) % 24
-        m = (total % 3600) // 60
-        s = total % 60
-        return f"{h:02d}:{m:02d}:{s:02d}"
-    if isinstance(value, time):
-        return value.strftime("%H:%M:%S")
-    text = str(value or "").strip()
-    if len(text) == 5:
-        return f"{text}:00"
-    return text[:8] if len(text) >= 8 else (text or "00:00:00")
+    traces: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _fmt_iso_wib(tgl: Any, jam: Any) -> str:
-    d = _fmt_date(tgl)
-    t = _fmt_time(jam)
+    d = fmt_date_key(tgl)
+    t = fmt_time_key(jam)
     return f"{d}T{t}+07:00" if d else ""
+
+
+def _is_valid_date(val: Any) -> bool:
+    d = fmt_date_key(val)
+    return bool(d) and not d.startswith("0000-00-00")
+
+
+def _fmt_iso_wib_dt(dt_val: Any) -> str:
+    if isinstance(dt_val, datetime):
+        return dt_val.strftime("%Y-%m-%dT%H:%M:%S+07:00")
+    raw = str(dt_val or "").strip()
+    if not raw or raw.startswith("0000-00-00"):
+        return ""
+    parts = raw.replace("T", " ").split(" ", 1)
+    d = fmt_date_key(parts[0])
+    t = fmt_time_key(parts[1] if len(parts) > 1 else "00:00:00")
+    return f"{d}T{t}+07:00" if d else ""
+
+
+def _fmt_narrative(raw: Any) -> str:
+    return (
+        str(raw or "")
+        .replace("\r\n", "<br>")
+        .replace("\r", "<br>")
+        .replace("\n", "<br>")
+        .replace("\t", " ")
+        .strip()
+    )
+
+
+def _dedupe_rows(
+    rows: list[dict[str, Any]], key_fn: Callable[[dict[str, Any]], tuple[Any, ...]]
+) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        k = key_fn(row)
+        if k not in seen:
+            seen.add(k)
+            out.append(row)
+    return out
+
+
+def load_allergy_rules(explicit_path: str | Path | None = None) -> list[dict[str, str]]:
+    """Load optional Khanza ``alergisatusehat.iyem`` keyword-to-FHIR allergy mappings."""
+    candidates: list[Path] = []
+    if explicit_path:
+        candidates.append(Path(explicit_path))
+    candidates.extend(
+        [
+            Path("/app/data/alergisatusehat.iyem"),
+            Path("cache/alergisatusehat.iyem"),
+        ]
+    )
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        raw_list = data.get("alergi") if isinstance(data, dict) else None
+        if not isinstance(raw_list, list):
+            continue
+        rules: list[dict[str, str]] = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            kw = str(item.get("keyword") or "").strip()
+            cat = str(item.get("category") or "").strip()
+            if kw and cat:
+                rules.append(
+                    {
+                        "keyword": kw.lower(),
+                        "category": cat,
+                        "coding_system": str(item.get("coding_system") or "").strip(),
+                        "coding_code": str(item.get("coding_code") or "").strip(),
+                        "coding_display": str(item.get("coding_display") or "").strip(),
+                        "text": str(item.get("text") or kw).strip(),
+                    }
+                )
+        return rules
+    return []
 
 
 def _parse_number(raw: Any) -> float | None:
@@ -191,8 +265,8 @@ def build_encounter_payload(
 
 def build_condition_payload(row: dict[str, Any], *, patient_id: str) -> dict[str, Any]:
     """Build FHIR R4 Condition (ICD-10 encounter diagnosis) payload."""
-    tgl = _fmt_date(row.get("tgl_registrasi"))
-    jam = _fmt_time(row.get("jam_reg"))
+    tgl = fmt_date_key(row.get("tgl_registrasi"))
+    jam = fmt_time_key(row.get("jam_reg"))
     nm_pasien = str(row.get("nm_pasien") or "").strip()
     return {
         "resourceType": "Condition",
@@ -242,8 +316,8 @@ def build_vital_observation_payload(
     practitioner_id: str,
 ) -> dict[str, Any] | None:
     """Build FHIR R4 Observation payload from a ``VitalSignSpec`` and row, or None if invalid."""
-    tgl = _fmt_date(row.get("tgl_perawatan"))
-    jam = _fmt_time(row.get("jam_rawat"))
+    tgl = fmt_date_key(row.get("tgl_perawatan"))
+    jam = fmt_time_key(row.get("jam_rawat"))
     iso_dt = f"{tgl}T{jam}+07:00"
     area_label = "Rawat Jalan/IGD" if status_lanjut == "Ralan" else "Rawat Inap"
 
@@ -452,7 +526,7 @@ def build_immunization_payload(
         ],
         "protocolApplied": [{"doseNumberPositiveInt": dose_num}],
     }
-    exp_date = _fmt_date(row.get("tgl_kadaluarsa"))
+    exp_date = fmt_date_key(row.get("tgl_kadaluarsa"))
     if exp_date and not exp_date.startswith("0000"):
         payload["expirationDate"] = exp_date
     return payload
@@ -617,7 +691,7 @@ def build_medication_dispense_payload(
     patient_id: str,
     practitioner_id: str,
 ) -> dict[str, Any]:
-    """Build FHIR R4 MedicationDispense payload for Ralan/Ranap."""
+    """Build FHIR R4 MedicationDispense payload for Ralan/Ranap in WIB (+07:00)."""
     cat_code = "outpatient" if status_lanjut == "Ralan" else "inpatient"
     cat_display = "Outpatient" if status_lanjut == "Ralan" else "Inpatient"
     dose_qty, freq = _parse_signa(row.get("aturan"))
@@ -671,8 +745,8 @@ def build_medication_dispense_payload(
             "display": str(row.get("nm_bangsal") or "").strip(),
         },
         "quantity": {"system": denom_sys, "code": denom_code, "value": disp_qty},
-        "whenPrepared": f"{_fmt_date(row.get('tgl_peresepan'))}T{_fmt_time(row.get('jam_peresepan'))}Z",
-        "whenHandedOver": f"{_fmt_date(row.get('tgl_perawatan'))}T{_fmt_time(row.get('jam'))}Z",
+        "whenPrepared": _fmt_iso_wib(row.get("tgl_peresepan"), row.get("jam_peresepan")),
+        "whenHandedOver": _fmt_iso_wib(row.get("tgl_perawatan"), row.get("jam")),
         "dosageInstruction": [
             {
                 "sequence": 1,
@@ -706,6 +780,617 @@ def build_medication_dispense_payload(
     return payload
 
 
+def build_service_request_payload(
+    row: dict[str, Any],
+    *,
+    organization_id: str,
+    patient_id: str,
+    practitioner_id: str,
+    kind: str,  # "rad" | "lab"
+) -> dict[str, Any]:
+    """Build FHIR R4 ServiceRequest payload for Radiology or Lab PK/MB."""
+    org = organization_id.strip()
+    noorder = str(row.get("noorder") or "").strip()
+    if kind == "rad":
+        id_sys = f"http://sys-ids.kemkes.go.id/acsn/{org}"
+        id_val = f"{noorder.replace('PR', '')}{str(row.get('kd_jenis_prw') or '').strip()}"
+        cat_code, cat_display = ("363679005", "Imaging")
+        order_label = str(row.get("nm_perawatan") or "").strip()
+        perf_display = "Ruang Radiologi/Petugas Radiologi"
+    else:
+        id_sys = f"http://sys-ids.kemkes.go.id/servicerequest/{org}"
+        id_val = f"{noorder}.{str(row.get('id_template') or '').strip()}"
+        cat_code, cat_display = ("108252007", "Laboratory procedure")
+        order_label = str(row.get("Pemeriksaan") or row.get("nm_perawatan") or "").strip()
+        perf_display = "Ruang Laborat/Petugas Laborat"
+
+    tgl_permintaan = fmt_date_key(row.get("tgl_permintaan"))
+    jam_permintaan = fmt_time_key(row.get("jam_permintaan"))
+    return {
+        "resourceType": "ServiceRequest",
+        "identifier": [{"system": id_sys, "value": id_val}],
+        "status": "active",
+        "intent": "order",
+        "category": [
+            {
+                "coding": [
+                    {
+                        "system": "http://snomed.info/sct",
+                        "code": cat_code,
+                        "display": cat_display,
+                    }
+                ]
+            }
+        ],
+        "code": {
+            "coding": [
+                {
+                    "system": str(row.get("system") or "").strip(),
+                    "code": str(row.get("code") or "").strip(),
+                    "display": str(row.get("display") or "").strip(),
+                }
+            ],
+            "text": order_label,
+        },
+        "subject": {"reference": f"Patient/{patient_id}"},
+        "encounter": {
+            "reference": f"Encounter/{str(row.get('id_encounter') or '').strip()}",
+            "display": (
+                f"Permintaan {order_label} atas nama pasien {str(row.get('nm_pasien') or '').strip()} "
+                f"No.RM {str(row.get('no_rkm_medis') or '').strip()} "
+                f"No.Rawat {str(row.get('no_rawat') or '').strip()}, "
+                f"pada tanggal {tgl_permintaan} {jam_permintaan}"
+            ),
+        },
+        "authoredOn": _fmt_iso_wib(tgl_permintaan, jam_permintaan),
+        "requester": {
+            "reference": f"Practitioner/{practitioner_id}",
+            "display": str(row.get("nama") or "").strip(),
+        },
+        "performer": [
+            {
+                "reference": f"Organization/{org}",
+                "display": perf_display,
+            }
+        ],
+        "reasonCode": [{"text": str(row.get("diagnosa_klinis") or "-").strip() or "-"}],
+    }
+
+
+def build_specimen_payload(
+    row: dict[str, Any],
+    *,
+    organization_id: str,
+    patient_id: str,
+    kind: str,  # "rad" | "lab"
+) -> dict[str, Any] | None:
+    """Build FHIR R4 Specimen payload for Radiology or Lab PK/MB."""
+    if not _is_valid_date(row.get("tgl_sampel")):
+        return None
+    org = organization_id.strip()
+    noorder = str(row.get("noorder") or "").strip()
+    suffix = (
+        str(row.get("kd_jenis_prw") or "").strip()
+        if kind == "rad"
+        else str(row.get("id_template") or "").strip()
+    )
+    return {
+        "resourceType": "Specimen",
+        "identifier": [
+            {
+                "system": f"http://sys-ids.kemkes.go.id/specimen/{org}",
+                "value": f"{noorder}.{suffix}",
+            }
+        ],
+        "status": "available",
+        "type": {
+            "coding": [
+                {
+                    "system": str(row.get("sampel_system") or "").strip(),
+                    "code": str(row.get("sampel_code") or "").strip(),
+                    "display": str(row.get("sampel_display") or "").strip(),
+                }
+            ]
+        },
+        "subject": {
+            "reference": f"Patient/{patient_id}",
+            "display": str(row.get("nm_pasien") or "").strip(),
+        },
+        "request": [
+            {"reference": f"ServiceRequest/{str(row.get('id_servicerequest') or '').strip()}"}
+        ],
+        "receivedTime": _fmt_iso_wib(row.get("tgl_sampel"), row.get("jam_sampel")),
+    }
+
+
+def build_diagnostic_observation_payload(
+    row: dict[str, Any],
+    *,
+    organization_id: str,
+    patient_id: str,
+    practitioner_id: str,
+    kind: str,  # "rad" | "lab"
+) -> dict[str, Any] | None:
+    """Build FHIR R4 Observation payload for Radiology or Lab PK/MB results."""
+    if not _is_valid_date(row.get("tgl_hasil")):
+        return None
+    org = organization_id.strip()
+    noorder = str(row.get("noorder") or "").strip()
+    tgl_hasil = fmt_date_key(row.get("tgl_hasil"))
+    jam_hasil = fmt_time_key(row.get("jam_hasil"))
+    issued_iso = _fmt_iso_wib(tgl_hasil, jam_hasil)
+
+    if kind == "rad":
+        id_val = f"{noorder}.{str(row.get('kd_jenis_prw') or '').strip()}"
+        cat_code, cat_display = ("imaging", "Imaging")
+        val_text = _fmt_narrative(row.get("hasil"))
+        enc_display = (
+            f"Hasil Pemeriksaan Radiologi {str(row.get('nm_perawatan') or '').strip()} "
+            f"No.Rawat {str(row.get('no_rawat') or '').strip()}, "
+            f"Atas Nama Pasien {str(row.get('nm_pasien') or '').strip()}, "
+            f"No.RM {str(row.get('no_rkm_medis') or '').strip()}, "
+            f"Pada Tanggal {tgl_hasil} {jam_hasil}"
+        )
+    else:
+        id_val = f"{noorder}.{str(row.get('id_template') or '').strip()}"
+        cat_code, cat_display = ("laboratory", "Laboratory")
+        nilai = str(row.get("nilai") or "").strip()
+        satuan = str(row.get("satuan") or "").strip()
+        rujukan = str(row.get("nilai_rujukan") or "").strip()
+        ket = str(row.get("keterangan") or "").strip()
+        raw_val = f"Hasil Lab : {nilai} {satuan}, Nilai Rujukan : {rujukan}"
+        if ket:
+            raw_val += f", Keterangan : {ket}"
+        val_text = _fmt_narrative(raw_val)
+        label = str(row.get("Pemeriksaan") or row.get("display") or "").strip()
+        enc_display = (
+            f"Hasil Pemeriksaan Lab {label} No.Rawat {str(row.get('no_rawat') or '').strip()}, "
+            f"Atas Nama Pasien {str(row.get('nm_pasien') or '').strip()}, "
+            f"No.RM {str(row.get('no_rkm_medis') or '').strip()}, "
+            f"Pada Tanggal {tgl_hasil} {jam_hasil}"
+        )
+
+    if not val_text:
+        return None
+    return {
+        "resourceType": "Observation",
+        "identifier": [
+            {
+                "system": f"http://sys-ids.kemkes.go.id/observation/{org}",
+                "value": id_val,
+            }
+        ],
+        "status": "final",
+        "category": [
+            {
+                "coding": [
+                    {
+                        "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                        "code": cat_code,
+                        "display": cat_display,
+                    }
+                ]
+            }
+        ],
+        "code": {
+            "coding": [
+                {
+                    "system": str(row.get("system") or "").strip(),
+                    "code": str(row.get("code") or "").strip(),
+                    "display": str(row.get("display") or "").strip(),
+                }
+            ]
+        },
+        "subject": {"reference": f"Patient/{patient_id}"},
+        "performer": [{"reference": f"Practitioner/{practitioner_id}"}],
+        "encounter": {
+            "reference": f"Encounter/{str(row.get('id_encounter') or '').strip()}",
+            "display": enc_display,
+        },
+        "specimen": {"reference": f"Specimen/{str(row.get('id_specimen') or '').strip()}"},
+        "effectiveDateTime": issued_iso,
+        "issued": issued_iso,
+        "valueString": val_text,
+    }
+
+
+def build_diagnostic_report_payload(
+    row: dict[str, Any],
+    *,
+    organization_id: str,
+    patient_id: str,
+    practitioner_id: str,
+    kind: str,  # "rad" | "lab"
+) -> dict[str, Any] | None:
+    """Build FHIR R4 DiagnosticReport payload for Radiology or Lab PK/MB."""
+    if not _is_valid_date(row.get("tgl_hasil")):
+        return None
+    org = organization_id.strip()
+    noorder = str(row.get("noorder") or "").strip()
+    issued_iso = _fmt_iso_wib(row.get("tgl_hasil"), row.get("jam_hasil"))
+    if kind == "rad":
+        sys_suffix, cat_code, cat_display = ("rad", "RAD", "Radiology")
+        id_val = f"{noorder}.{str(row.get('kd_jenis_prw') or '').strip()}"
+        conclusion = _fmt_narrative(row.get("hasil"))
+    else:
+        sys_suffix, cat_code, cat_display = ("lab", "LAB", "Laboratory")
+        id_val = f"{noorder}.{str(row.get('id_template') or '').strip()}"
+        conclusion = _fmt_narrative(row.get("kesan"))
+
+    return {
+        "resourceType": "DiagnosticReport",
+        "identifier": [
+            {
+                "system": f"http://sys-ids.kemkes.go.id/diagnostic/{org}/{sys_suffix}",
+                "use": "official",
+                "value": id_val,
+            }
+        ],
+        "status": "final",
+        "category": [
+            {
+                "coding": [
+                    {
+                        "system": "http://terminology.hl7.org/CodeSystem/v2-0074",
+                        "code": cat_code,
+                        "display": cat_display,
+                    }
+                ]
+            }
+        ],
+        "code": {
+            "coding": [
+                {
+                    "code": str(row.get("code") or "").strip(),
+                    "display": str(row.get("display") or "").strip(),
+                    "system": str(row.get("system") or "").strip(),
+                }
+            ]
+        },
+        "subject": {"reference": f"Patient/{patient_id}"},
+        "encounter": {"reference": f"Encounter/{str(row.get('id_encounter') or '').strip()}"},
+        "effectiveDateTime": issued_iso,
+        "issued": issued_iso,
+        "performer": [{"reference": f"Practitioner/{practitioner_id}"}],
+        "specimen": [{"reference": f"Specimen/{str(row.get('id_specimen') or '').strip()}"}],
+        "result": [{"reference": f"Observation/{str(row.get('id_observation') or '').strip()}"}],
+        "basedOn": [
+            {"reference": f"ServiceRequest/{str(row.get('id_servicerequest') or '').strip()}"}
+        ],
+        "conclusion": conclusion,
+    }
+
+
+def build_clinical_impression_payload(
+    row: dict[str, Any],
+    *,
+    patient_id: str,
+    practitioner_id: str,
+) -> dict[str, Any]:
+    """Build FHIR R4 ClinicalImpression payload from SOAP assessment + Condition."""
+    iso_dt = _fmt_iso_wib(row.get("tgl_perawatan"), row.get("jam_rawat"))
+    keluhan = _fmt_narrative(row.get("keluhan"))
+    pemeriksaan = _fmt_narrative(row.get("pemeriksaan"))
+    return {
+        "resourceType": "ClinicalImpression",
+        "status": "completed",
+        "description": f"{keluhan}, {pemeriksaan}".strip(" ,"),
+        "subject": {"reference": f"Patient/{patient_id}"},
+        "encounter": {"reference": f"Encounter/{str(row.get('id_encounter') or '').strip()}"},
+        "effectiveDateTime": iso_dt,
+        "date": iso_dt,
+        "assessor": {"reference": f"Practitioner/{practitioner_id}"},
+        "summary": _fmt_narrative(row.get("penilaian")),
+        "finding": [
+            {
+                "itemCodeableConcept": {
+                    "coding": [
+                        {
+                            "system": "http://hl7.org/fhir/sid/icd-10",
+                            "code": str(row.get("kd_penyakit") or "").strip(),
+                            "display": str(row.get("nm_penyakit") or "").strip(),
+                        }
+                    ]
+                },
+                "itemReference": {
+                    "reference": f"Condition/{str(row.get('id_condition') or '').strip()}"
+                },
+            }
+        ],
+        "prognosisCodeableConcept": [
+            {
+                "coding": [
+                    {
+                        "system": "http://terminology.kemkes.go.id/CodeSystem/clinical-term",
+                        "code": "PR000001",
+                        "display": "Prognosis",
+                    }
+                ]
+            }
+        ],
+    }
+
+
+def build_care_plan_payload(
+    row: dict[str, Any],
+    *,
+    organization_id: str,
+    patient_id: str,
+    practitioner_id: str,
+    status_lanjut: str,
+) -> dict[str, Any]:
+    """Build FHIR R4 CarePlan payload from SOAP RTL instructions."""
+    cat_code, cat_display = (
+        ("736271009", "Outpatient care plan")
+        if status_lanjut == "Ralan"
+        else ("736353004", "Inpatient care plan")
+    )
+    nm_pasien = str(row.get("nm_pasien") or "").strip()
+    no_rawat = str(row.get("no_rawat") or "").strip()
+    tgl_reg = fmt_date_key(row.get("tgl_registrasi"))
+    return {
+        "resourceType": "CarePlan",
+        "identifier": {
+            "system": f"http://sys-ids.kemkes.go.id/careplan/{organization_id.strip()}",
+            "value": no_rawat,
+        },
+        "title": "Instruksi Medik dan Keperawatan Pasien",
+        "status": "active",
+        "category": [
+            {
+                "coding": [
+                    {
+                        "system": "http://snomed.info/sct",
+                        "code": cat_code,
+                        "display": cat_display,
+                    }
+                ]
+            }
+        ],
+        "intent": "plan",
+        "description": _fmt_narrative(row.get("rtl")),
+        "subject": {"reference": f"Patient/{patient_id}", "display": nm_pasien},
+        "encounter": {
+            "reference": f"Encounter/{str(row.get('id_encounter') or '').strip()}",
+            "display": f"Kunjungan {nm_pasien} pada tanggal {tgl_reg} dengan nomor kunjungan {no_rawat}",
+        },
+        "created": _fmt_iso_wib(row.get("tgl_perawatan"), row.get("jam_rawat")),
+        "author": {
+            "reference": f"Practitioner/{practitioner_id}",
+            "display": str(row.get("nama") or "").strip(),
+        },
+    }
+
+
+def build_allergy_intolerance_payload(
+    row: dict[str, Any],
+    *,
+    organization_id: str,
+    patient_id: str,
+    practitioner_id: str,
+    rules: list[dict[str, str]],
+) -> dict[str, Any] | None:
+    """Build FHIR R4 AllergyIntolerance payload if keyword matches loaded allergy rules."""
+    raw_alergi = str(row.get("alergi") or "").strip().lower()
+    if not raw_alergi or not rules:
+        return None
+    matched = next((r for r in rules if r["keyword"] in raw_alergi), None)
+    if matched is None:
+        return None
+    nm_pasien = str(row.get("nm_pasien") or "").strip()
+    no_rawat = str(row.get("no_rawat") or "").strip()
+    tgl_reg = fmt_date_key(row.get("tgl_registrasi"))
+    jam_reg = fmt_time_key(row.get("jam_reg"))
+    return {
+        "resourceType": "AllergyIntolerance",
+        "identifier": [
+            {
+                "system": f"http://sys-ids.kemkes.go.id/allergy/{organization_id.strip()}",
+                "value": no_rawat,
+            }
+        ],
+        "clinicalStatus": {
+            "coding": [
+                {
+                    "system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-clinical",
+                    "code": "active",
+                    "display": "Active",
+                }
+            ]
+        },
+        "verificationStatus": {
+            "coding": [
+                {
+                    "system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-verification",
+                    "code": "confirmed",
+                    "display": "Confirmed",
+                }
+            ]
+        },
+        "category": [matched["category"]],
+        "code": {
+            "coding": [
+                {
+                    "system": matched["coding_system"],
+                    "code": matched["coding_code"],
+                    "display": matched["coding_display"],
+                }
+            ],
+            "text": matched["text"],
+        },
+        "patient": {"reference": f"Patient/{patient_id}", "display": nm_pasien},
+        "encounter": {
+            "reference": f"Encounter/{str(row.get('id_encounter') or '').strip()}",
+            "display": f"Kunjungan {nm_pasien} pada tanggal {tgl_reg} {jam_reg} dengan nomor kunjungan {no_rawat}",
+        },
+        "recordedDate": _fmt_iso_wib(row.get("tgl_perawatan"), row.get("jam_rawat")),
+        "recorder": {
+            "reference": f"Practitioner/{practitioner_id}",
+            "display": str(row.get("nama") or "").strip(),
+        },
+    }
+
+
+def build_diet_composition_payload(
+    row: dict[str, Any],
+    *,
+    organization_id: str,
+    patient_id: str,
+    practitioner_id: str,
+) -> dict[str, Any] | None:
+    """Build FHIR R4 Composition payload for ADIME nutrition/diet instructions."""
+    date_iso = _fmt_iso_wib_dt(row.get("tanggal"))
+    div_text = _fmt_narrative(row.get("instruksi"))
+    if not date_iso or not div_text:
+        return None
+    org = organization_id.strip()
+    nm_pasien = str(row.get("nm_pasien") or "").strip()
+    no_rawat = str(row.get("no_rawat") or "").strip()
+    tgl_reg = fmt_date_key(row.get("tgl_registrasi"))
+    return {
+        "resourceType": "Composition",
+        "identifier": {
+            "system": f"http://sys-ids.kemkes.go.id/composition/{org}",
+            "value": no_rawat,
+        },
+        "status": "final",
+        "type": {
+            "coding": [
+                {
+                    "system": "http://loinc.org",
+                    "code": "18842-5",
+                    "display": "Discharge summary",
+                }
+            ]
+        },
+        "category": [
+            {
+                "coding": [
+                    {
+                        "system": "http://loinc.org",
+                        "code": "LP173421-1",
+                        "display": "Report",
+                    }
+                ]
+            }
+        ],
+        "subject": {"reference": f"Patient/{patient_id}", "display": nm_pasien},
+        "encounter": {
+            "reference": f"Encounter/{str(row.get('id_encounter') or '').strip()}",
+            "display": f"Kunjungan {nm_pasien} pada tanggal {tgl_reg} dengan nomor kunjungan {no_rawat}",
+        },
+        "date": date_iso,
+        "author": [
+            {
+                "reference": f"Practitioner/{practitioner_id}",
+                "display": str(row.get("nama") or "").strip(),
+            }
+        ],
+        "title": "Modul Gizi",
+        "custodian": {"reference": f"Organization/{org}"},
+        "section": [
+            {
+                "code": {
+                    "coding": [
+                        {
+                            "system": "http://loinc.org",
+                            "code": "42344-2",
+                            "display": "Discharge diet (narrative)",
+                        }
+                    ]
+                },
+                "text": {"status": "additional", "div": div_text},
+            }
+        ],
+    }
+
+
+def build_medication_statement_payload(
+    row: dict[str, Any],
+    *,
+    organization_id: str,
+    status_lanjut: str,
+    patient_id: str,
+) -> dict[str, Any] | None:
+    """Build FHIR R4 MedicationStatement payload for dispensed prescriptions."""
+    if not _is_valid_date(row.get("tgl_penyerahan")):
+        return None
+    dose_qty, freq = _parse_signa(row.get("aturan_pakai"))
+    no_resep = str(row.get("no_resep") or "").strip()
+    kode_brng = str(row.get("kode_brng") or "").strip()
+    no_racik = str(row.get("no_racik") or "").strip()
+    id_val = f"{no_resep}-{kode_brng}-{no_racik}" if no_racik else f"{no_resep}-{kode_brng}"
+    cat_code, cat_disp = (
+        ("outpatient", "Outpatient")
+        if status_lanjut == "Ralan"
+        else ("inpatient", "Inpatient")
+    )
+    nm_pasien = str(row.get("nm_pasien") or "").strip()
+    denom_code = str(row.get("denominator_code") or "").strip()
+    denom_sys = str(row.get("denominator_system") or "").strip()
+    return {
+        "resourceType": "MedicationStatement",
+        "identifier": [
+            {
+                "system": f"http://sys-ids.kemkes.go.id/medicationstatement/{organization_id.strip()}",
+                "use": "official",
+                "value": id_val,
+            }
+        ],
+        "status": "completed",
+        "category": {
+            "coding": [
+                {
+                    "system": "http://terminology.hl7.org/CodeSystem/medication-statement-category",
+                    "code": cat_code,
+                    "display": cat_disp,
+                }
+            ]
+        },
+        "medicationReference": {
+            "reference": f"Medication/{str(row.get('id_medication') or '').strip()}",
+            "display": str(row.get("obat_display") or "").strip(),
+        },
+        "subject": {"reference": f"Patient/{patient_id}", "display": nm_pasien},
+        "dosage": [
+            {
+                "text": str(row.get("aturan_pakai") or "").strip(),
+                "timing": {"repeat": {"frequency": freq, "period": 1, "periodUnit": "d"}},
+                "route": {
+                    "coding": [
+                        {
+                            "system": str(row.get("route_system") or "").strip(),
+                            "code": str(row.get("route_code") or "").strip(),
+                            "display": str(row.get("route_display") or "").strip(),
+                        }
+                    ]
+                },
+                "doseAndRate": [
+                    {
+                        "doseQuantity": {
+                            "value": dose_qty,
+                            "unit": denom_code,
+                            "system": denom_sys,
+                            "code": denom_code,
+                        }
+                    }
+                ],
+            }
+        ],
+        "dateAsserted": _fmt_iso_wib(row.get("tgl_penyerahan"), row.get("jam_penyerahan")),
+        "informationSource": {
+            "reference": f"Patient/{patient_id}",
+            "display": nm_pasien,
+        },
+        "context": {
+            "reference": f"Encounter/{str(row.get('id_encounter') or '').strip()}"
+        },
+        "note": [
+            {"text": "Sudah dilakukan proses telaah obat oleh petugas dan obat sudah diserahkan ke pasien"}
+        ],
+    }
+
+
 class SatuSehatSyncEngine:
     """Orchestrates Stage-1 Kemenkes Satu Sehat core clinical FHIR sync."""
 
@@ -716,13 +1401,137 @@ class SatuSehatSyncEngine:
         *,
         organization_id: str,
         max_workers: int = 4,
+        sync_medication_master: bool = False,
+        require_paid_for_encounter: bool = False,
+        state_db_path: str | Path | None = None,
+        allergy_mapping_path: str | Path | None = None,
     ) -> None:
         self._repo = repo
         self._client = client
         self._organization_id = organization_id.strip()
         self._max_workers = max(1, min(16, int(max_workers)))
-        # Track encounters PUT as finished in-process to avoid repeat PUTs every batch.
-        self._finished_encounters: set[str] = set()
+        self._sync_medication_master = bool(sync_medication_master)
+        self._require_paid_for_encounter = bool(require_paid_for_encounter)
+        self._state_lock = threading.Lock()
+        self._state_db_conn: sqlite3.Connection | None = None
+        self._finished_encounters: set[str] = self._init_finished_state(state_db_path)
+        self._allergy_rules: list[dict[str, str]] = load_allergy_rules(allergy_mapping_path)
+        self._trace_lock = threading.Lock()
+        self._trace_seq = 0
+        self._recent_traces: deque[dict[str, Any]] = deque(maxlen=100)
+        self._failed_traces: deque[dict[str, Any]] = deque(maxlen=100)
+
+    def _init_finished_state(self, state_db_path: str | Path | None) -> set[str]:
+        """Open optional local SQLite state DB and preload finished encounters."""
+        if not state_db_path:
+            return set()
+        try:
+            db_path = Path(state_db_path)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS encounter_finished ("
+                "no_rawat TEXT PRIMARY KEY, "
+                "id_encounter TEXT NOT NULL, "
+                "finished_at TEXT NOT NULL)"
+            )
+            conn.commit()
+            rows = conn.execute("SELECT no_rawat FROM encounter_finished").fetchall()
+            self._state_db_conn = conn
+            return {str(r[0]).strip() for r in rows if r and str(r[0]).strip()}
+        except Exception:
+            self._state_db_conn = None
+            return set()
+
+    def _mark_encounter_finished(self, no_rawat: str, encounter_id: str) -> None:
+        nr = no_rawat.strip()
+        if not nr:
+            return
+        with self._state_lock:
+            self._finished_encounters.add(nr)
+            if self._state_db_conn is not None:
+                try:
+                    self._state_db_conn.execute(
+                        "INSERT OR REPLACE INTO encounter_finished (no_rawat, id_encounter, finished_at) "
+                        "VALUES (?, ?, ?)",
+                        (nr, encounter_id.strip(), datetime.now().isoformat(timespec="seconds")),
+                    )
+                    self._state_db_conn.commit()
+                except Exception:
+                    pass
+            elif len(self._finished_encounters) > 10000:
+                self._finished_encounters.clear()
+                self._finished_encounters.add(nr)
+
+    def get_finished_encounters(self) -> set[str]:
+        """Return a snapshot copy of encounters confirmed finished via PUT."""
+        with self._state_lock:
+            return set(self._finished_encounters)
+
+    def close(self) -> None:
+        """Close local state database connection if opened."""
+        with self._state_lock:
+            conn = self._state_db_conn
+            self._state_db_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _record_trace(
+        self,
+        *,
+        resource: str,
+        method: str,
+        path: str,
+        no_rawat: str,
+        payload: dict[str, Any] | None,
+        resp: SatuSehatResponse,
+        summary: SatuSehatSyncSummary | None = None,
+    ) -> dict[str, Any]:
+        with self._trace_lock:
+            self._trace_seq += 1
+            entry: dict[str, Any] = {
+                "seq": self._trace_seq,
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "resource": resource,
+                "method": method,
+                "path": path,
+                "no_rawat": no_rawat,
+                "ok": resp.ok,
+                "status_code": resp.status_code,
+                "resource_id": resp.resource_id,
+                "message": resp.message,
+                "request_json": payload,
+                "response_json": resp.raw,
+            }
+            self._recent_traces.append(entry)
+            if not resp.ok:
+                self._failed_traces.append(entry)
+        if summary is not None and len(summary.traces) < 100:
+            summary.traces.append(entry)
+        return entry
+
+    def get_traces(
+        self,
+        *,
+        errors_only: bool = False,
+        no_rawat: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return newest-first FHIR exchange traces (preserving latest failures separately)."""
+        clean_nr = (no_rawat or "").strip()
+        with self._trace_lock:
+            if errors_only:
+                pool = list(self._failed_traces)
+            else:
+                merged = {item["seq"]: item for item in (*self._failed_traces, *self._recent_traces)}
+                pool = sorted(merged.values(), key=lambda x: x["seq"])
+        if clean_nr:
+            pool = [item for item in pool if item.get("no_rawat") == clean_nr]
+        pool.reverse()
+        return pool[: max(1, min(200, int(limit)))]
 
     def _emit(
         self,
@@ -750,6 +1559,7 @@ class SatuSehatSyncEngine:
         save_fn: Callable[[dict[str, Any], Any], None] | None,
         summary: SatuSehatSyncSummary,
         resource_name: str,
+        skip_reasons: Counter[str],
         on_event: Callable[[SyncEvent], None] | None,
     ) -> None:
         """Execute HTTP work concurrently while keeping MySQL writes on the coordinator thread."""
@@ -769,6 +1579,7 @@ class SatuSehatSyncEngine:
 
                 if skipped:
                     summary.skipped += 1
+                    skip_reasons[msg] += 1
                     continue
 
                 if ok:
@@ -801,18 +1612,69 @@ class SatuSehatSyncEngine:
 
         patient_id = self._client.lookup_patient_id(nik_pasien)
         if not patient_id:
-            return ("", "", f"Patient IHS ID tidak ditemukan untuk NIK pasien {nik_pasien}")
+            return ("", "", "Patient IHS ID tidak ditemukan untuk NIK")
 
         practitioner_id = ""
         if need_practitioner:
             practitioner_id = self._client.lookup_practitioner_id(nik_praktisi)
             if not practitioner_id:
-                return (
-                    "",
-                    "",
-                    f"Practitioner IHS ID tidak ditemukan untuk NIK praktisi {nik_praktisi}",
-                )
+                return ("", "", "Practitioner IHS ID tidak ditemukan untuk NIK")
         return (patient_id, practitioner_id, None)
+
+    def _post_resource_batch(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        fhir_path: str,
+        resource_name: str,
+        need_practitioner: bool,
+        payload_fn: Callable[[dict[str, Any], str, str], dict[str, Any] | None],
+        label_fn: Callable[[dict[str, Any]], str],
+        save_fn: Callable[[dict[str, Any], str], None],
+        summary: SatuSehatSyncSummary,
+        skip_reasons: Counter[str],
+        on_event: Callable[[SyncEvent], None] | None,
+    ) -> None:
+        """Shared pipeline for FHIR POST resources: resolve NIK -> build -> POST -> persist."""
+        if not rows:
+            return
+
+        def _work(row: dict[str, Any]) -> tuple[bool, bool, str, Any]:
+            patient_id, practitioner_id, skip_reason = self._resolve_ids(
+                row, need_practitioner=need_practitioner
+            )
+            if skip_reason:
+                return (False, True, skip_reason, None)
+            payload = payload_fn(row, patient_id, practitioner_id)
+            if payload is None:
+                return (False, True, f"Nilai {resource_name} tidak valid", None)
+            resp = self._client.request_fhir("POST", fhir_path, payload)
+            no_rawat = str(row.get("no_rawat") or "").strip()
+            self._record_trace(
+                resource=resource_name,
+                method="POST",
+                path=fhir_path,
+                no_rawat=no_rawat,
+                payload=payload,
+                resp=resp,
+                summary=summary,
+            )
+            item_label = label_fn(row)
+            if resp.ok and resp.resource_id:
+                return (
+                    True,
+                    False,
+                    f"{resource_name} {item_label} -> {resp.resource_id}",
+                    resp.resource_id,
+                )
+            return (
+                False,
+                False,
+                f"{resource_name} {item_label} gagal: {resp.message}",
+                None,
+            )
+
+        self._run_batch(rows, _work, save_fn, summary, resource_name, skip_reasons, on_event)
 
     def _sync_encounters(
         self,
@@ -820,21 +1682,42 @@ class SatuSehatSyncEngine:
         tgl2: date,
         *,
         radiology_only: bool,
+        no_rawat: str | None = None,
         summary: SatuSehatSyncSummary,
         unavailable: list[str],
+        skip_reasons: Counter[str],
         on_event: Callable[[SyncEvent], None] | None,
     ) -> None:
         rows = self._repo.get_encounters(
-            tgl1, tgl2, radiology_only=radiology_only, unavailable=unavailable
+            tgl1,
+            tgl2,
+            radiology_only=radiology_only,
+            require_paid=self._require_paid_for_encounter,
+            no_rawat=no_rawat,
+            unavailable=unavailable,
         )
+        clean_nr = (no_rawat or "").strip()
+        finished_snapshot = self.get_finished_encounters()
         eligible: list[dict[str, Any]] = []
         for row in rows:
-            no_rawat = str(row.get("no_rawat") or "").strip()
+            nr = str(row.get("no_rawat") or "").strip()
             existing_id = str(row.get("id_encounter") or "").strip()
-            if radiology_only and existing_id:
-                continue
-            if existing_id and no_rawat in self._finished_encounters:
-                continue
+            is_paid = str(row.get("status_bayar") or "").strip() == "Sudah Bayar"
+            if existing_id:
+                if radiology_only:
+                    continue
+                if not is_paid:
+                    skip_reasons["Encounter belum Sudah Bayar (tetap arrived)"] += 1
+                    if clean_nr:
+                        self._emit(
+                            on_event,
+                            "info",
+                            f"Encounter {nr} ({existing_id}) tetap status 'arrived' karena belum Sudah Bayar; lanjut sinkron resource klinis lain.",
+                            no_rawat=nr,
+                        )
+                    continue
+                if not clean_nr and nr in finished_snapshot:
+                    continue
             eligible.append(row)
 
         def _work(row: dict[str, Any]) -> tuple[bool, bool, str, Any]:
@@ -843,7 +1726,7 @@ class SatuSehatSyncEngine:
             )
             if skip_reason:
                 return (False, True, skip_reason, None)
-            no_rawat = str(row.get("no_rawat") or "").strip()
+            nr = str(row.get("no_rawat") or "").strip()
             existing_id = str(row.get("id_encounter") or "").strip()
             payload = build_encounter_payload(
                 row,
@@ -853,210 +1736,86 @@ class SatuSehatSyncEngine:
                 encounter_id=existing_id,
             )
             if existing_id:
-                resp: SatuSehatResponse = self._client.request_fhir(
-                    "PUT", f"/Encounter/{existing_id}", payload
-                )
+                method = "PUT"
+                path = f"/Encounter/{existing_id}"
                 action = "PUT finish"
             else:
-                resp = self._client.request_fhir("POST", "/Encounter", payload)
+                method = "POST"
+                path = "/Encounter"
                 action = "POST"
+            resp: SatuSehatResponse = self._client.request_fhir(method, path, payload)
+            self._record_trace(
+                resource="Encounter",
+                method=method,
+                path=path,
+                no_rawat=nr,
+                payload=payload,
+                resp=resp,
+                summary=summary,
+            )
             if resp.ok and (resp.resource_id or existing_id):
                 rid = resp.resource_id or existing_id
                 return (
                     True,
                     False,
-                    f"Encounter {action} {no_rawat} -> {rid}",
+                    f"Encounter {action} {nr} -> {rid}",
                     (rid, bool(existing_id)),
                 )
-            return (False, False, f"Encounter {action} {no_rawat} gagal: {resp.message}", None)
+            return (False, False, f"Encounter {action} {nr} gagal: {resp.message}", None)
 
         def _save(row: dict[str, Any], arg: Any) -> None:
             rid, was_existing = arg
-            no_rawat = str(row.get("no_rawat") or "").strip()
-            self._repo.save_encounter(no_rawat, rid)
+            no_rawat_val = str(row.get("no_rawat") or "").strip()
+            self._repo.save_encounter(no_rawat_val, rid)
             if was_existing:
-                if len(self._finished_encounters) > 5000:
-                    self._finished_encounters.clear()
-                self._finished_encounters.add(no_rawat)
+                self._mark_encounter_finished(no_rawat_val, rid)
 
-        self._run_batch(eligible, _work, _save, summary, "Encounter", on_event)
-
-    def _sync_conditions(
-        self,
-        tgl1: date,
-        tgl2: date,
-        summary: SatuSehatSyncSummary,
-        unavailable: list[str],
-        on_event: Callable[[SyncEvent], None] | None,
-    ) -> None:
-        rows = self._repo.get_pending_conditions(tgl1, tgl2, unavailable=unavailable)
-
-        def _work(row: dict[str, Any]) -> tuple[bool, bool, str, Any]:
-            patient_id, _, skip_reason = self._resolve_ids(row, need_practitioner=False)
-            if skip_reason:
-                return (False, True, skip_reason, None)
-            payload = build_condition_payload(row, patient_id=patient_id)
-            resp = self._client.request_fhir("POST", "/Condition", payload)
-            no_rawat = str(row.get("no_rawat") or "").strip()
-            kd = str(row.get("kd_penyakit") or "").strip()
-            if resp.ok and resp.resource_id:
-                return (True, False, f"Condition {no_rawat}/{kd} -> {resp.resource_id}", resp.resource_id)
-            return (False, False, f"Condition {no_rawat}/{kd} gagal: {resp.message}", None)
-
-        def _save(row: dict[str, Any], rid: str) -> None:
-            self._repo.save_condition(
-                str(row.get("no_rawat") or "").strip(),
-                str(row.get("kd_penyakit") or "").strip(),
-                str(row.get("status_diagnosa") or row.get("status_lanjut") or "Ralan").strip(),
-                rid,
-            )
-
-        self._run_batch(rows, _work, _save, summary, "Condition", on_event)
+        self._run_batch(eligible, _work, _save, summary, "Encounter", skip_reasons, on_event)
 
     def _sync_vital_signs(
         self,
         tgl1: date,
         tgl2: date,
+        *,
+        no_rawat: str | None = None,
         summary: SatuSehatSyncSummary,
         unavailable: list[str],
+        skip_reasons: Counter[str],
         on_event: Callable[[SyncEvent], None] | None,
     ) -> None:
-        for spec in TTV_SPECS:
-            statuses = ("Ralan", "Ranap") if spec.include_ranap else ("Ralan",)
-            for status_lanjut in statuses:
-                rows = self._repo.get_pending_vital_observations(
-                    spec, status_lanjut, tgl1, tgl2, unavailable=unavailable
-                )
-                if not rows:
-                    continue
-
-                def _work(
-                    row: dict[str, Any],
-                    _spec: VitalSignSpec = spec,
-                    _st: str = status_lanjut,
-                ) -> tuple[bool, bool, str, Any]:
-                    patient_id, practitioner_id, skip_reason = self._resolve_ids(
-                        row, need_practitioner=True
-                    )
-                    if skip_reason:
-                        return (False, True, skip_reason, None)
-                    payload = build_vital_observation_payload(
-                        _spec,
-                        row,
-                        status_lanjut=_st,
-                        patient_id=patient_id,
-                        practitioner_id=practitioner_id,
-                    )
-                    if payload is None:
-                        return (False, True, f"Nilai {_spec.label} tidak valid", None)
-                    resp = self._client.request_fhir("POST", "/Observation", payload)
-                    no_rawat = str(row.get("no_rawat") or "").strip()
-                    if resp.ok and resp.resource_id:
-                        return (
-                            True,
-                            False,
-                            f"Observation {_spec.label} ({_st}) {no_rawat} -> {resp.resource_id}",
-                            resp.resource_id,
-                        )
-                    return (
-                        False,
-                        False,
-                        f"Observation {_spec.label} ({_st}) {no_rawat} gagal: {resp.message}",
-                        None,
-                    )
-
-                def _save(
-                    row: dict[str, Any],
-                    rid: str,
-                    _table: str = spec.target_table,
-                    _st: str = status_lanjut,
-                ) -> None:
-                    self._repo.save_vital_observation(
-                        _table,
-                        str(row.get("no_rawat") or "").strip(),
-                        _fmt_date(row.get("tgl_perawatan")),
-                        _fmt_time(row.get("jam_rawat")),
+        for status_lanjut in ("Ralan", "Ranap"):
+            grouped = self._repo.get_pending_vitals_batch(
+                status_lanjut, tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+            )
+            for spec_key, rows in grouped.items():
+                spec = _TTV_BY_KEY[spec_key]
+                self._post_resource_batch(
+                    rows=rows,
+                    fhir_path="/Observation",
+                    resource_name=f"Observation ({spec.key})",
+                    need_practitioner=True,
+                    payload_fn=lambda r, pid, drid, _sp=spec, _st=status_lanjut: build_vital_observation_payload(
+                        _sp, r, status_lanjut=_st, patient_id=pid, practitioner_id=drid
+                    ),
+                    label_fn=lambda r, _st=status_lanjut: f"({_st}) {str(r.get('no_rawat') or '').strip()}",
+                    save_fn=lambda r, rid, _tbl=spec.target_table, _st=status_lanjut: self._repo.save_vital_observation(
+                        _tbl,
+                        str(r.get("no_rawat") or "").strip(),
+                        fmt_date_key(r.get("tgl_perawatan")),
+                        fmt_time_key(r.get("jam_rawat")),
                         _st,
                         rid,
-                    )
-
-                self._run_batch(rows, _work, _save, summary, f"Observation ({spec.key})", on_event)
-
-    def _sync_procedures(
-        self,
-        tgl1: date,
-        tgl2: date,
-        summary: SatuSehatSyncSummary,
-        unavailable: list[str],
-        on_event: Callable[[SyncEvent], None] | None,
-    ) -> None:
-        rows = self._repo.get_pending_procedures(tgl1, tgl2, unavailable=unavailable)
-
-        def _work(row: dict[str, Any]) -> tuple[bool, bool, str, Any]:
-            patient_id, _, skip_reason = self._resolve_ids(row, need_practitioner=False)
-            if skip_reason:
-                return (False, True, skip_reason, None)
-            payload = build_procedure_payload(row, patient_id=patient_id)
-            resp = self._client.request_fhir("POST", "/Procedure", payload)
-            no_rawat = str(row.get("no_rawat") or "").strip()
-            kode = str(row.get("kode") or "").strip()
-            if resp.ok and resp.resource_id:
-                return (True, False, f"Procedure {no_rawat}/{kode} -> {resp.resource_id}", resp.resource_id)
-            return (False, False, f"Procedure {no_rawat}/{kode} gagal: {resp.message}", None)
-
-        def _save(row: dict[str, Any], rid: str) -> None:
-            self._repo.save_procedure(
-                str(row.get("no_rawat") or "").strip(),
-                str(row.get("kode") or "").strip(),
-                str(row.get("status_prosedur") or row.get("status_lanjut") or "Ralan").strip(),
-                rid,
-            )
-
-        self._run_batch(rows, _work, _save, summary, "Procedure", on_event)
-
-    def _sync_immunizations(
-        self,
-        tgl1: date,
-        tgl2: date,
-        summary: SatuSehatSyncSummary,
-        unavailable: list[str],
-        on_event: Callable[[SyncEvent], None] | None,
-    ) -> None:
-        rows = self._repo.get_pending_immunizations(tgl1, tgl2, unavailable=unavailable)
-
-        def _work(row: dict[str, Any]) -> tuple[bool, bool, str, Any]:
-            patient_id, practitioner_id, skip_reason = self._resolve_ids(
-                row, need_practitioner=True
-            )
-            if skip_reason:
-                return (False, True, skip_reason, None)
-            payload = build_immunization_payload(
-                row, patient_id=patient_id, practitioner_id=practitioner_id
-            )
-            resp = self._client.request_fhir("POST", "/Immunization", payload)
-            no_rawat = str(row.get("no_rawat") or "").strip()
-            kode = str(row.get("kode_brng") or "").strip()
-            if resp.ok and resp.resource_id:
-                return (True, False, f"Immunization {no_rawat}/{kode} -> {resp.resource_id}", resp.resource_id)
-            return (False, False, f"Immunization {no_rawat}/{kode} gagal: {resp.message}", None)
-
-        def _save(row: dict[str, Any], rid: str) -> None:
-            self._repo.save_immunization(
-                str(row.get("no_rawat") or "").strip(),
-                _fmt_date(row.get("tgl_perawatan")),
-                _fmt_time(row.get("jam")),
-                str(row.get("kode_brng") or "").strip(),
-                str(row.get("no_batch") or "").strip(),
-                str(row.get("no_faktur") or "").strip(),
-                rid,
-            )
-
-        self._run_batch(rows, _work, _save, summary, "Immunization", on_event)
+                    ),
+                    summary=summary,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                )
 
     def _sync_medications(
         self,
         summary: SatuSehatSyncSummary,
         unavailable: list[str],
+        skip_reasons: Counter[str],
         on_event: Callable[[SyncEvent], None] | None,
     ) -> None:
         rows = self._repo.get_mapped_medications(unavailable=unavailable)
@@ -1066,131 +1825,245 @@ class SatuSehatSyncEngine:
             kode = str(row.get("kode_brng") or "").strip()
             if not med_id:
                 return (False, True, "ID Medication kosong", None)
+            path = f"/Medication/{med_id}"
             payload = build_medication_payload(row, organization_id=self._organization_id)
-            resp = self._client.request_fhir("PUT", f"/Medication/{med_id}", payload)
+            resp = self._client.request_fhir("PUT", path, payload)
+            self._record_trace(
+                resource="Medication",
+                method="PUT",
+                path=path,
+                no_rawat="",
+                payload=payload,
+                resp=resp,
+                summary=summary,
+            )
             if resp.ok:
                 return (True, False, f"Medication PUT {kode} -> {med_id}", None)
             return (False, False, f"Medication PUT {kode} gagal: {resp.message}", None)
 
-        self._run_batch(rows, _work, None, summary, "Medication", on_event)
+        self._run_batch(rows, _work, None, summary, "Medication", skip_reasons, on_event)
 
-    def _sync_medication_requests(
+    def _sync_radiology_pipeline(
         self,
         tgl1: date,
         tgl2: date,
+        *,
+        no_rawat: str | None = None,
         summary: SatuSehatSyncSummary,
         unavailable: list[str],
+        skip_reasons: Counter[str],
         on_event: Callable[[SyncEvent], None] | None,
     ) -> None:
-        for status_lanjut in ("Ralan", "Ranap"):
-            for racikan in (False, True):
-                rows = self._repo.get_pending_medication_requests(
-                    status_lanjut, racikan=racikan, tgl1=tgl1, tgl2=tgl2, unavailable=unavailable
-                )
-                if not rows:
-                    continue
+        """Run Stage 2A Radiology chain: ServiceRequest -> Specimen -> Observation -> DiagnosticReport."""
+        rad_label = lambda r: f"{str(r.get('noorder') or '').strip()}/{str(r.get('kd_jenis_prw') or '').strip()}"
+        self._post_resource_batch(
+            rows=self._repo.get_pending_rad_service_requests(
+                tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+            ),
+            fhir_path="/ServiceRequest",
+            resource_name="ServiceRequestRadiologi",
+            need_practitioner=True,
+            payload_fn=lambda r, pid, drid: build_service_request_payload(
+                r,
+                organization_id=self._organization_id,
+                patient_id=pid,
+                practitioner_id=drid,
+                kind="rad",
+            ),
+            label_fn=rad_label,
+            save_fn=lambda r, rid: self._repo.save_rad_service_request(
+                str(r.get("noorder") or "").strip(),
+                str(r.get("kd_jenis_prw") or "").strip(),
+                rid,
+            ),
+            summary=summary,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
+        self._post_resource_batch(
+            rows=self._repo.get_pending_rad_specimens(
+                tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+            ),
+            fhir_path="/Specimen",
+            resource_name="SpecimenRadiologi",
+            need_practitioner=False,
+            payload_fn=lambda r, pid, _dr: build_specimen_payload(
+                r, organization_id=self._organization_id, patient_id=pid, kind="rad"
+            ),
+            label_fn=rad_label,
+            save_fn=lambda r, rid: self._repo.save_rad_specimen(
+                str(r.get("noorder") or "").strip(),
+                str(r.get("kd_jenis_prw") or "").strip(),
+                rid,
+            ),
+            summary=summary,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
+        self._post_resource_batch(
+            rows=self._repo.get_pending_rad_observations(
+                tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+            ),
+            fhir_path="/Observation",
+            resource_name="ObservationRadiologi",
+            need_practitioner=True,
+            payload_fn=lambda r, pid, drid: build_diagnostic_observation_payload(
+                r,
+                organization_id=self._organization_id,
+                patient_id=pid,
+                practitioner_id=drid,
+                kind="rad",
+            ),
+            label_fn=rad_label,
+            save_fn=lambda r, rid: self._repo.save_rad_observation(
+                str(r.get("noorder") or "").strip(),
+                str(r.get("kd_jenis_prw") or "").strip(),
+                rid,
+            ),
+            summary=summary,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
+        self._post_resource_batch(
+            rows=self._repo.get_pending_rad_diagnostic_reports(
+                tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+            ),
+            fhir_path="/DiagnosticReport",
+            resource_name="DiagnosticReportRadiologi",
+            need_practitioner=True,
+            payload_fn=lambda r, pid, drid: build_diagnostic_report_payload(
+                r,
+                organization_id=self._organization_id,
+                patient_id=pid,
+                practitioner_id=drid,
+                kind="rad",
+            ),
+            label_fn=rad_label,
+            save_fn=lambda r, rid: self._repo.save_rad_diagnostic_report(
+                str(r.get("noorder") or "").strip(),
+                str(r.get("kd_jenis_prw") or "").strip(),
+                rid,
+            ),
+            summary=summary,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
 
-                def _work(
-                    row: dict[str, Any], _st: str = status_lanjut
-                ) -> tuple[bool, bool, str, Any]:
-                    patient_id, practitioner_id, skip_reason = self._resolve_ids(
-                        row, need_practitioner=True
-                    )
-                    if skip_reason:
-                        return (False, True, skip_reason, None)
-                    payload = build_medication_request_payload(
-                        row,
-                        organization_id=self._organization_id,
-                        status_lanjut=_st,
-                        patient_id=patient_id,
-                        practitioner_id=practitioner_id,
-                    )
-                    resp = self._client.request_fhir("POST", "/MedicationRequest", payload)
-                    no_resep = str(row.get("no_resep") or "").strip()
-                    kode = str(row.get("kode_brng") or "").strip()
-                    if resp.ok and resp.resource_id:
-                        return (
-                            True,
-                            False,
-                            f"MedicationRequest ({_st}) {no_resep}/{kode} -> {resp.resource_id}",
-                            resp.resource_id,
-                        )
-                    return (
-                        False,
-                        False,
-                        f"MedicationRequest ({_st}) {no_resep}/{kode} gagal: {resp.message}",
-                        None,
-                    )
-
-                def _save(row: dict[str, Any], rid: str) -> None:
-                    self._repo.save_medication_request(
-                        str(row.get("no_resep") or "").strip(),
-                        str(row.get("kode_brng") or "").strip(),
-                        rid,
-                        no_racik=str(row.get("no_racik") or "").strip(),
-                    )
-
-                self._run_batch(rows, _work, _save, summary, "MedicationRequest", on_event)
-
-    def _sync_medication_dispenses(
+    def _sync_lab_pipeline(
         self,
+        lab_mode: str,
         tgl1: date,
         tgl2: date,
+        *,
+        no_rawat: str | None = None,
         summary: SatuSehatSyncSummary,
         unavailable: list[str],
+        skip_reasons: Counter[str],
         on_event: Callable[[SyncEvent], None] | None,
     ) -> None:
-        for status_lanjut in ("Ralan", "Ranap"):
-            rows = self._repo.get_pending_medication_dispenses(
-                status_lanjut, tgl1, tgl2, unavailable=unavailable
-            )
-            if not rows:
-                continue
-
-            def _work(
-                row: dict[str, Any], _st: str = status_lanjut
-            ) -> tuple[bool, bool, str, Any]:
-                patient_id, practitioner_id, skip_reason = self._resolve_ids(
-                    row, need_practitioner=True
-                )
-                if skip_reason:
-                    return (False, True, skip_reason, None)
-                payload = build_medication_dispense_payload(
-                    row,
-                    organization_id=self._organization_id,
-                    status_lanjut=_st,
-                    patient_id=patient_id,
-                    practitioner_id=practitioner_id,
-                )
-                resp = self._client.request_fhir("POST", "/MedicationDispense", payload)
-                no_rawat = str(row.get("no_rawat") or "").strip()
-                kode = str(row.get("kode_brng") or "").strip()
-                if resp.ok and resp.resource_id:
-                    return (
-                        True,
-                        False,
-                        f"MedicationDispense ({_st}) {no_rawat}/{kode} -> {resp.resource_id}",
-                        resp.resource_id,
-                    )
-                return (
-                    False,
-                    False,
-                    f"MedicationDispense ({_st}) {no_rawat}/{kode} gagal: {resp.message}",
-                    None,
-                )
-
-            def _save(row: dict[str, Any], rid: str) -> None:
-                self._repo.save_medication_dispense(
-                    str(row.get("no_rawat") or "").strip(),
-                    _fmt_date(row.get("tgl_perawatan")),
-                    _fmt_time(row.get("jam")),
-                    str(row.get("kode_brng") or "").strip(),
-                    str(row.get("no_batch") or "").strip(),
-                    str(row.get("no_faktur") or "").strip(),
-                    rid,
-                )
-
-            self._run_batch(rows, _work, _save, summary, "MedicationDispense", on_event)
+        """Run Stage 2A Lab PK or MB chain: ServiceRequest -> Specimen -> Observation -> DiagnosticReport."""
+        tag = "LabPK" if lab_mode == "pk" else "LabMB"
+        lab_label = lambda r: f"{str(r.get('noorder') or '').strip()}.{str(r.get('id_template') or '').strip()}"
+        self._post_resource_batch(
+            rows=self._repo.get_pending_lab_service_requests(
+                lab_mode, tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+            ),
+            fhir_path="/ServiceRequest",
+            resource_name=f"ServiceRequest{tag}",
+            need_practitioner=True,
+            payload_fn=lambda r, pid, drid: build_service_request_payload(
+                r,
+                organization_id=self._organization_id,
+                patient_id=pid,
+                practitioner_id=drid,
+                kind="lab",
+            ),
+            label_fn=lab_label,
+            save_fn=lambda r, rid: self._repo.save_lab_service_request(
+                lab_mode,
+                str(r.get("noorder") or "").strip(),
+                str(r.get("kd_jenis_prw") or "").strip(),
+                str(r.get("id_template") or "").strip(),
+                rid,
+            ),
+            summary=summary,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
+        self._post_resource_batch(
+            rows=self._repo.get_pending_lab_specimens(
+                lab_mode, tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+            ),
+            fhir_path="/Specimen",
+            resource_name=f"Specimen{tag}",
+            need_practitioner=False,
+            payload_fn=lambda r, pid, _dr: build_specimen_payload(
+                r, organization_id=self._organization_id, patient_id=pid, kind="lab"
+            ),
+            label_fn=lab_label,
+            save_fn=lambda r, rid: self._repo.save_lab_specimen(
+                lab_mode,
+                str(r.get("noorder") or "").strip(),
+                str(r.get("kd_jenis_prw") or "").strip(),
+                str(r.get("id_template") or "").strip(),
+                rid,
+            ),
+            summary=summary,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
+        self._post_resource_batch(
+            rows=self._repo.get_pending_lab_observations(
+                lab_mode, tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+            ),
+            fhir_path="/Observation",
+            resource_name=f"Observation{tag}",
+            need_practitioner=True,
+            payload_fn=lambda r, pid, drid: build_diagnostic_observation_payload(
+                r,
+                organization_id=self._organization_id,
+                patient_id=pid,
+                practitioner_id=drid,
+                kind="lab",
+            ),
+            label_fn=lab_label,
+            save_fn=lambda r, rid: self._repo.save_lab_observation(
+                lab_mode,
+                str(r.get("noorder") or "").strip(),
+                str(r.get("kd_jenis_prw") or "").strip(),
+                str(r.get("id_template") or "").strip(),
+                rid,
+            ),
+            summary=summary,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
+        self._post_resource_batch(
+            rows=self._repo.get_pending_lab_diagnostic_reports(
+                lab_mode, tgl1, tgl2, no_rawat=no_rawat, unavailable=unavailable
+            ),
+            fhir_path="/DiagnosticReport",
+            resource_name=f"DiagnosticReport{tag}",
+            need_practitioner=True,
+            payload_fn=lambda r, pid, drid: build_diagnostic_report_payload(
+                r,
+                organization_id=self._organization_id,
+                patient_id=pid,
+                practitioner_id=drid,
+                kind="lab",
+            ),
+            label_fn=lab_label,
+            save_fn=lambda r, rid: self._repo.save_lab_diagnostic_report(
+                lab_mode,
+                str(r.get("noorder") or "").strip(),
+                str(r.get("kd_jenis_prw") or "").strip(),
+                str(r.get("id_template") or "").strip(),
+                rid,
+            ),
+            summary=summary,
+            skip_reasons=skip_reasons,
+            on_event=on_event,
+        )
 
     def run_cycle(
         self,
@@ -1198,66 +2071,443 @@ class SatuSehatSyncEngine:
         tgl2: date,
         *,
         fast_only: bool = False,
+        no_rawat: str | None = None,
+        sync_medication_master: bool | None = None,
         on_event: Callable[[SyncEvent], None] | None = None,
     ) -> SatuSehatSyncSummary:
-        """Execute either fast 4-minute Encounter check or full Stage-1 clinical batch."""
-        mode = "fast" if fast_only else "full"
+        """Execute fast Encounter check, single ``no_rawat`` manual sync, or full clinical batch."""
+        clean_nr = (no_rawat or "").strip() or None
+        mode = "manual" if clean_nr else ("fast" if fast_only else "full")
         summary = SatuSehatSyncSummary(mode=mode)
 
         if not self._organization_id:
             msg = "Satu Sehat dilewati: organization_id belum diisi."
             summary.errors.append(msg)
-            self._emit(on_event, "warning", msg)
+            self._emit(on_event, "warning", msg, no_rawat=clean_nr)
             return summary
 
-        if not self._client._config.client_id.strip() or not self._client._config.client_secret.strip():
+        if not self._client.has_credentials():
             msg = "Satu Sehat dilewati: client_id / client_secret belum diisi."
             summary.errors.append(msg)
-            self._emit(on_event, "warning", msg)
+            self._emit(on_event, "warning", msg, no_rawat=clean_nr)
             return summary
 
         unavailable: list[str] = []
+        skip_reasons: Counter[str] = Counter()
+        run_med_master = (
+            self._sync_medication_master
+            if sync_medication_master is None
+            else bool(sync_medication_master)
+        )
+        scope_label = f"No. Rawat {clean_nr}" if clean_nr else f"{tgl1.isoformat()}..{tgl2.isoformat()}"
         self._emit(
             on_event,
             "info",
-            f"Memulai sinkronisasi Satu Sehat ({mode}) {tgl1.isoformat()}..{tgl2.isoformat()}...",
+            f"Memulai sinkronisasi Satu Sehat ({mode}) {scope_label}...",
+            no_rawat=clean_nr,
         )
 
-        if fast_only:
-            self._sync_encounters(
-                tgl1,
-                tgl2,
-                radiology_only=True,
-                summary=summary,
-                unavailable=unavailable,
-                on_event=on_event,
+        def _timed(phase: str, fn: Callable[[], None]) -> None:
+            t_start = time.perf_counter()
+            fn()
+            summary.timings[phase] = round(time.perf_counter() - t_start, 3)
+
+        if fast_only and not clean_nr:
+            _timed(
+                "EncounterRad",
+                lambda: self._sync_encounters(
+                    tgl1,
+                    tgl2,
+                    radiology_only=True,
+                    summary=summary,
+                    unavailable=unavailable,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
             )
         else:
-            self._sync_medications(summary, unavailable, on_event)
-            self._sync_encounters(
-                tgl1,
-                tgl2,
-                radiology_only=False,
-                summary=summary,
-                unavailable=unavailable,
-                on_event=on_event,
+            if run_med_master and not clean_nr:
+                _timed(
+                    "Medication",
+                    lambda: self._sync_medications(summary, unavailable, skip_reasons, on_event),
+                )
+
+            _timed(
+                "Encounter",
+                lambda: self._sync_encounters(
+                    tgl1,
+                    tgl2,
+                    radiology_only=False,
+                    no_rawat=clean_nr,
+                    summary=summary,
+                    unavailable=unavailable,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
             )
-            self._sync_conditions(tgl1, tgl2, summary, unavailable, on_event)
-            self._sync_vital_signs(tgl1, tgl2, summary, unavailable, on_event)
-            self._sync_procedures(tgl1, tgl2, summary, unavailable, on_event)
-            self._sync_immunizations(tgl1, tgl2, summary, unavailable, on_event)
-            self._sync_medication_requests(tgl1, tgl2, summary, unavailable, on_event)
-            self._sync_medication_dispenses(tgl1, tgl2, summary, unavailable, on_event)
+            _timed(
+                "Condition",
+                lambda: self._post_resource_batch(
+                    rows=self._repo.get_pending_conditions(
+                        tgl1, tgl2, no_rawat=clean_nr, unavailable=unavailable
+                    ),
+                    fhir_path="/Condition",
+                    resource_name="Condition",
+                    need_practitioner=False,
+                    payload_fn=lambda r, pid, _dr: build_condition_payload(r, patient_id=pid),
+                    label_fn=lambda r: f"{str(r.get('no_rawat') or '').strip()}/{str(r.get('kd_penyakit') or '').strip()}",
+                    save_fn=lambda r, rid: self._repo.save_condition(
+                        str(r.get("no_rawat") or "").strip(),
+                        str(r.get("kd_penyakit") or "").strip(),
+                        str(r.get("status_diagnosa") or r.get("status_lanjut") or "Ralan").strip(),
+                        rid,
+                    ),
+                    summary=summary,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
+            )
+            _timed(
+                "ObservationTTV",
+                lambda: self._sync_vital_signs(
+                    tgl1,
+                    tgl2,
+                    no_rawat=clean_nr,
+                    summary=summary,
+                    unavailable=unavailable,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
+            )
+            _timed(
+                "Procedure",
+                lambda: self._post_resource_batch(
+                    rows=self._repo.get_pending_procedures(
+                        tgl1, tgl2, no_rawat=clean_nr, unavailable=unavailable
+                    ),
+                    fhir_path="/Procedure",
+                    resource_name="Procedure",
+                    need_practitioner=False,
+                    payload_fn=lambda r, pid, _dr: build_procedure_payload(r, patient_id=pid),
+                    label_fn=lambda r: f"{str(r.get('no_rawat') or '').strip()}/{str(r.get('kode') or '').strip()}",
+                    save_fn=lambda r, rid: self._repo.save_procedure(
+                        str(r.get("no_rawat") or "").strip(),
+                        str(r.get("kode") or "").strip(),
+                        str(r.get("status_prosedur") or r.get("status_lanjut") or "Ralan").strip(),
+                        rid,
+                    ),
+                    summary=summary,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
+            )
+            _timed(
+                "Immunization",
+                lambda: self._post_resource_batch(
+                    rows=self._repo.get_pending_immunizations(
+                        tgl1, tgl2, no_rawat=clean_nr, unavailable=unavailable
+                    ),
+                    fhir_path="/Immunization",
+                    resource_name="Immunization",
+                    need_practitioner=True,
+                    payload_fn=lambda r, pid, drid: build_immunization_payload(
+                        r, patient_id=pid, practitioner_id=drid
+                    ),
+                    label_fn=lambda r: f"{str(r.get('no_rawat') or '').strip()}/{str(r.get('kode_brng') or '').strip()}",
+                    save_fn=lambda r, rid: self._repo.save_immunization(
+                        str(r.get("no_rawat") or "").strip(),
+                        fmt_date_key(r.get("tgl_perawatan")),
+                        fmt_time_key(r.get("jam")),
+                        str(r.get("kode_brng") or "").strip(),
+                        str(r.get("no_batch") or "").strip(),
+                        str(r.get("no_faktur") or "").strip(),
+                        rid,
+                    ),
+                    summary=summary,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
+            )
+            _timed(
+                "MedicationRequest",
+                lambda: [
+                    self._post_resource_batch(
+                        rows=self._repo.get_pending_medication_requests(
+                            st,
+                            racikan=rac,
+                            tgl1=tgl1,
+                            tgl2=tgl2,
+                            no_rawat=clean_nr,
+                            unavailable=unavailable,
+                        ),
+                        fhir_path="/MedicationRequest",
+                        resource_name="MedicationRequest",
+                        need_practitioner=True,
+                        payload_fn=lambda r, pid, drid, _st=st: build_medication_request_payload(
+                            r,
+                            organization_id=self._organization_id,
+                            status_lanjut=_st,
+                            patient_id=pid,
+                            practitioner_id=drid,
+                        ),
+                        label_fn=lambda r, _st=st: f"({_st}) {str(r.get('no_resep') or '').strip()}/{str(r.get('kode_brng') or '').strip()}",
+                        save_fn=lambda r, rid: self._repo.save_medication_request(
+                            str(r.get("no_resep") or "").strip(),
+                            str(r.get("kode_brng") or "").strip(),
+                            rid,
+                            no_racik=str(r.get("no_racik") or "").strip(),
+                        ),
+                        summary=summary,
+                        skip_reasons=skip_reasons,
+                        on_event=on_event,
+                    )
+                    for st in ("Ralan", "Ranap")
+                    for rac in (False, True)
+                ],
+            )
+            _timed(
+                "MedicationDispense",
+                lambda: [
+                    self._post_resource_batch(
+                        rows=self._repo.get_pending_medication_dispenses(
+                            st, tgl1, tgl2, no_rawat=clean_nr, unavailable=unavailable
+                        ),
+                        fhir_path="/MedicationDispense",
+                        resource_name="MedicationDispense",
+                        need_practitioner=True,
+                        payload_fn=lambda r, pid, drid, _st=st: build_medication_dispense_payload(
+                            r,
+                            organization_id=self._organization_id,
+                            status_lanjut=_st,
+                            patient_id=pid,
+                            practitioner_id=drid,
+                        ),
+                        label_fn=lambda r, _st=st: f"({_st}) {str(r.get('no_rawat') or '').strip()}/{str(r.get('kode_brng') or '').strip()}",
+                        save_fn=lambda r, rid: self._repo.save_medication_dispense(
+                            str(r.get("no_rawat") or "").strip(),
+                            fmt_date_key(r.get("tgl_perawatan")),
+                            fmt_time_key(r.get("jam")),
+                            str(r.get("kode_brng") or "").strip(),
+                            str(r.get("no_batch") or "").strip(),
+                            str(r.get("no_faktur") or "").strip(),
+                            rid,
+                        ),
+                        summary=summary,
+                        skip_reasons=skip_reasons,
+                        on_event=on_event,
+                    )
+                    for st in ("Ralan", "Ranap")
+                ],
+            )
+            # --- Stage 2B: Clinical Complementary ---
+            _timed(
+                "ClinicalImpression",
+                lambda: [
+                    self._post_resource_batch(
+                        rows=_dedupe_rows(
+                            self._repo.get_pending_clinical_impressions(
+                                st, tgl1, tgl2, no_rawat=clean_nr, unavailable=unavailable
+                            ),
+                            lambda r: (
+                                str(r.get("no_rawat") or "").strip(),
+                                fmt_date_key(r.get("tgl_perawatan")),
+                                fmt_time_key(r.get("jam_rawat")),
+                            ),
+                        ),
+                        fhir_path="/ClinicalImpression",
+                        resource_name="ClinicalImpression",
+                        need_practitioner=True,
+                        payload_fn=lambda r, pid, drid: build_clinical_impression_payload(
+                            r, patient_id=pid, practitioner_id=drid
+                        ),
+                        label_fn=lambda r, _st=st: f"({_st}) {str(r.get('no_rawat') or '').strip()}",
+                        save_fn=lambda r, rid, _st=st: self._repo.save_clinical_impression(
+                            str(r.get("no_rawat") or "").strip(),
+                            fmt_date_key(r.get("tgl_perawatan")),
+                            fmt_time_key(r.get("jam_rawat")),
+                            _st,
+                            rid,
+                        ),
+                        summary=summary,
+                        skip_reasons=skip_reasons,
+                        on_event=on_event,
+                    )
+                    for st in ("Ralan", "Ranap")
+                ],
+            )
+            _timed(
+                "CarePlan",
+                lambda: [
+                    self._post_resource_batch(
+                        rows=self._repo.get_pending_care_plans(
+                            st, tgl1, tgl2, no_rawat=clean_nr, unavailable=unavailable
+                        ),
+                        fhir_path="/CarePlan",
+                        resource_name="CarePlan",
+                        need_practitioner=True,
+                        payload_fn=lambda r, pid, drid, _st=st: build_care_plan_payload(
+                            r,
+                            organization_id=self._organization_id,
+                            patient_id=pid,
+                            practitioner_id=drid,
+                            status_lanjut=_st,
+                        ),
+                        label_fn=lambda r, _st=st: f"({_st}) {str(r.get('no_rawat') or '').strip()}",
+                        save_fn=lambda r, rid, _st=st: self._repo.save_care_plan(
+                            str(r.get("no_rawat") or "").strip(),
+                            fmt_date_key(r.get("tgl_perawatan")),
+                            fmt_time_key(r.get("jam_rawat")),
+                            _st,
+                            rid,
+                        ),
+                        summary=summary,
+                        skip_reasons=skip_reasons,
+                        on_event=on_event,
+                    )
+                    for st in ("Ralan", "Ranap")
+                ],
+            )
+            if self._allergy_rules:
+                _timed(
+                    "AllergyIntolerance",
+                    lambda: [
+                        self._post_resource_batch(
+                            rows=self._repo.get_pending_allergies(
+                                st, tgl1, tgl2, no_rawat=clean_nr, unavailable=unavailable
+                            ),
+                            fhir_path="/AllergyIntolerance",
+                            resource_name="AllergyIntolerance",
+                            need_practitioner=True,
+                            payload_fn=lambda r, pid, drid: build_allergy_intolerance_payload(
+                                r,
+                                organization_id=self._organization_id,
+                                patient_id=pid,
+                                practitioner_id=drid,
+                                rules=self._allergy_rules,
+                            ),
+                            label_fn=lambda r, _st=st: f"({_st}) {str(r.get('no_rawat') or '').strip()}",
+                            save_fn=lambda r, rid, _st=st: self._repo.save_allergy(
+                                str(r.get("no_rawat") or "").strip(),
+                                fmt_date_key(r.get("tgl_perawatan")),
+                                fmt_time_key(r.get("jam_rawat")),
+                                _st,
+                                rid,
+                            ),
+                            summary=summary,
+                            skip_reasons=skip_reasons,
+                            on_event=on_event,
+                        )
+                        for st in ("Ralan", "Ranap")
+                    ],
+                )
+            _timed(
+                "DietGizi",
+                lambda: self._post_resource_batch(
+                    rows=self._repo.get_pending_diets(
+                        tgl1, tgl2, no_rawat=clean_nr, unavailable=unavailable
+                    ),
+                    fhir_path="/Composition",
+                    resource_name="DietGizi",
+                    need_practitioner=True,
+                    payload_fn=lambda r, pid, drid: build_diet_composition_payload(
+                        r,
+                        organization_id=self._organization_id,
+                        patient_id=pid,
+                        practitioner_id=drid,
+                    ),
+                    label_fn=lambda r: f"{str(r.get('no_rawat') or '').strip()}",
+                    save_fn=lambda r, rid: self._repo.save_diet(
+                        str(r.get("no_rawat") or "").strip(),
+                        str(r.get("tanggal") or "").strip(),
+                        rid,
+                    ),
+                    summary=summary,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
+            )
+            _timed(
+                "MedicationStatement",
+                lambda: [
+                    self._post_resource_batch(
+                        rows=self._repo.get_pending_medication_statements(
+                            st,
+                            racikan=rac,
+                            tgl1=tgl1,
+                            tgl2=tgl2,
+                            no_rawat=clean_nr,
+                            unavailable=unavailable,
+                        ),
+                        fhir_path="/MedicationStatement",
+                        resource_name="MedicationStatement",
+                        need_practitioner=False,
+                        payload_fn=lambda r, pid, _dr, _st=st: build_medication_statement_payload(
+                            r,
+                            organization_id=self._organization_id,
+                            status_lanjut=_st,
+                            patient_id=pid,
+                        ),
+                        label_fn=lambda r, _st=st: f"({_st}) {str(r.get('no_resep') or '').strip()}/{str(r.get('kode_brng') or '').strip()}",
+                        save_fn=lambda r, rid, _rac=rac: self._repo.save_medication_statement(
+                            str(r.get("no_resep") or "").strip(),
+                            str(r.get("kode_brng") or "").strip(),
+                            rid,
+                            racikan=_rac,
+                            no_racik=str(r.get("no_racik") or "").strip(),
+                        ),
+                        summary=summary,
+                        skip_reasons=skip_reasons,
+                        on_event=on_event,
+                    )
+                    for st in ("Ralan", "Ranap")
+                    for rac in (False, True)
+                ],
+            )
+            # --- Stage 2A: Radiologi & Lab PK/MB ---
+            _timed(
+                "Radiologi",
+                lambda: self._sync_radiology_pipeline(
+                    tgl1,
+                    tgl2,
+                    no_rawat=clean_nr,
+                    summary=summary,
+                    unavailable=unavailable,
+                    skip_reasons=skip_reasons,
+                    on_event=on_event,
+                ),
+            )
+            for lab_mode, phase_name in (("pk", "LabPK"), ("mb", "LabMB")):
+                _timed(
+                    phase_name,
+                    lambda _lm=lab_mode: self._sync_lab_pipeline(
+                        _lm,
+                        tgl1,
+                        tgl2,
+                        no_rawat=clean_nr,
+                        summary=summary,
+                        unavailable=unavailable,
+                        skip_reasons=skip_reasons,
+                        on_event=on_event,
+                    ),
+                )
 
         if unavailable:
-            warn = "Tabel Satu Sehat belum tersedia di DB: " + ", ".join(unavailable)
-            self._emit(on_event, "warning", warn)
+            self._emit(
+                on_event,
+                "warning",
+                "Tabel Satu Sehat belum tersedia di DB: " + ", ".join(unavailable),
+            )
+        if skip_reasons:
+            reasons_txt = ", ".join(f"{k} ({v}x)" for k, v in skip_reasons.most_common(4))
+            self._emit(on_event, "info", f"Ringkasan dilewati: {reasons_txt}")
 
+        timing_txt = ", ".join(f"{k} {v:.2f}s" for k, v in summary.timings.items() if v >= 0.01)
         done_level = "success" if summary.failed == 0 else "warning"
+        suffix = f" [{timing_txt}]" if timing_txt else ""
         self._emit(
             on_event,
             done_level,
             f"Satu Sehat ({mode}) selesai: {summary.succeeded} sukses, "
-            f"{summary.failed} gagal, {summary.skipped} dilewati.",
+            f"{summary.failed} gagal, {summary.skipped} dilewati.{suffix}",
         )
         return summary

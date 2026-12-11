@@ -87,6 +87,8 @@ class SatuSehatSyncRequest(BaseModel):
     mode: Literal["full", "fast"] = "full"
     tanggal1: date | None = None
     tanggal2: date | None = None
+    no_rawat: str | None = None
+    background: bool = False
 
 
 def get_runner(request: Request) -> SyncRunner:
@@ -459,7 +461,9 @@ def get_satusehat_summary(
     try:
         with _db_scope(runner.config) as (db, _repo):
             ss_repo = SatuSehatRepository(db)
-            items = ss_repo.get_resource_status_summary(t1, t2)
+            items = ss_repo.get_resource_status_summary(
+                t1, t2, require_paid_for_encounter=cfg.require_paid_for_encounter
+            )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Gagal memuat ringkasan Satu Sehat: {exc}") from exc
 
@@ -467,6 +471,7 @@ def get_satusehat_summary(
         "tanggal1": t1.isoformat(),
         "tanggal2": t2.isoformat(),
         "enabled": cfg.enabled,
+        "require_paid_for_encounter": cfg.require_paid_for_encounter,
         "environment": (
             "STAGING"
             if any(tok in cfg.fhir_url.lower() for tok in ("stg", "staging", "dev"))
@@ -479,7 +484,54 @@ def get_satusehat_summary(
             "total": sum(i["total"] for i in items),
             "sent": sum(i["sent"] for i in items),
             "pending": sum(i["pending"] for i in items),
+            "ready": sum(i.get("ready", 0) for i in items),
+            "blocked": sum(i.get("blocked", 0) for i in items),
         },
+    }
+
+
+@router.get("/api/satusehat/traces")
+def get_satusehat_traces(
+    runner: RunnerDep,
+    errors_only: Annotated[bool, Query()] = False,
+    no_rawat: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> dict[str, Any]:
+    items = runner.get_satusehat_traces(
+        errors_only=errors_only, no_rawat=no_rawat, limit=limit
+    )
+    return {"total": len(items), "items": items}
+
+
+@router.get("/api/satusehat/visits")
+def get_satusehat_visits(
+    runner: RunnerDep,
+    tanggal1: Annotated[date | None, Query()] = None,
+    tanggal2: Annotated[date | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 150,
+) -> dict[str, Any]:
+    default_t1, default_t2 = runner.current_date_range()
+    t1 = tanggal1 or default_t1
+    t2 = tanggal2 or default_t2
+    if t2 < t1:
+        raise HTTPException(status_code=400, detail="tanggal2 harus >= tanggal1")
+    try:
+        with _db_scope(runner.config) as (db, _repo):
+            ss_repo = SatuSehatRepository(db)
+            items = ss_repo.get_visit_details(
+                t1,
+                t2,
+                limit=limit,
+                finished_encounters=runner.get_satusehat_finished_encounters(),
+                require_paid_for_encounter=runner.config.satusehat.require_paid_for_encounter,
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal memuat detail kunjungan Satu Sehat: {exc}") from exc
+    return {
+        "tanggal1": t1.isoformat(),
+        "tanggal2": t2.isoformat(),
+        "total": len(items),
+        "items": items,
     }
 
 
@@ -491,10 +543,28 @@ def trigger_satusehat_sync(
     req = body or SatuSehatSyncRequest()
     if req.tanggal1 and req.tanggal2 and req.tanggal2 < req.tanggal1:
         raise HTTPException(status_code=400, detail="tanggal2 harus >= tanggal1")
+    if req.background and not (req.no_rawat and req.no_rawat.strip()):
+        queued = runner.trigger_manual_satusehat_sync(
+            fast_only=(req.mode == "fast"),
+            tanggal1=req.tanggal1,
+            tanggal2=req.tanggal2,
+        )
+        return {
+            "ok": queued,
+            "started": queued,
+            "skipped": not queued,
+            "mode": req.mode,
+            "message": (
+                f"Sinkronisasi Satu Sehat ({req.mode}) dimulai di background. Pantau progres di Live Log."
+                if queued
+                else "Sinkronisasi Satu Sehat masih berjalan."
+            ),
+        }
     summary = runner.run_satusehat_cycle(
         fast_only=(req.mode == "fast"),
         tanggal1=req.tanggal1,
         tanggal2=req.tanggal2,
+        no_rawat=req.no_rawat,
     )
     if summary is None:
         return {
@@ -508,6 +578,7 @@ def trigger_satusehat_sync(
             "skipped_rows": 0,
             "by_resource": {},
             "errors": [],
+            "traces": [],
         }
     return {
         "ok": summary.failed == 0 and not (summary.errors and summary.succeeded == 0),
@@ -522,7 +593,9 @@ def trigger_satusehat_sync(
         "failed": summary.failed,
         "skipped_rows": summary.skipped,
         "by_resource": summary.by_resource,
+        "timings": summary.timings,
         "errors": summary.errors[:20],
+        "traces": summary.traces,
     }
 
 

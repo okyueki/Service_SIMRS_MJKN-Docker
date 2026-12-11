@@ -461,6 +461,7 @@
             <div class="card toolbar">
               <span id="ss-env-pill" class="pill pill-neutral mono">STAGING</span>
               <span id="ss-enabled-pill" class="pill pill-neutral">Auto-Sync: Nonaktif</span>
+              <span id="ss-worker-pill" class="pill pill-neutral mono">Batch: --:--</span>
               <div class="field-group">
                 <label for="ss-tgl1">Tanggal 1</label>
                 <input type="date" id="ss-tgl1">
@@ -472,7 +473,7 @@
               <button id="ss-load-btn" class="btn" type="button">Muat Ringkasan</button>
               <div class="spacer"></div>
               <button id="ss-fast-btn" class="btn" type="button">Sync Cepat (Encounter Rad)</button>
-              <button id="ss-sync-btn" class="btn btn-primary" type="button">Sync Core Klinis</button>
+              <button id="ss-sync-btn" class="btn btn-primary" type="button">Sync Semua Resource</button>
             </div>
 
             <div class="metrics-grid" role="group" aria-label="Ringkasan pengiriman Satu Sehat">
@@ -499,14 +500,21 @@
             </div>
 
             <div id="ss-status-banner" class="card banner">
-              Klik 'Muat Ringkasan' untuk mengecek status Encounter, Condition, Observation TTV, Procedure, Vaksin, dan Farmasi Satu Sehat.
+              Klik 'Muat Ringkasan' untuk mengecek status Encounter, Diagnosa, TTV, Prosedur, Vaksin, Farmasi, Radiologi, Lab PK/MB, dan Klinis Pelengkap Satu Sehat.
             </div>
 
-            <div class="card table-wrap">
+            <div class="tabs" role="tablist" aria-label="Tampilan data Satu Sehat">
+              <button class="ss-tab-btn tab-btn active" role="tab" aria-selected="true" data-ss-tab="summary" type="button">Ringkasan Resource</button>
+              <button class="ss-tab-btn tab-btn" role="tab" aria-selected="false" data-ss-tab="visits" type="button">Detail Kunjungan</button>
+              <button class="ss-tab-btn tab-btn" role="tab" aria-selected="false" data-ss-tab="traces" type="button">Trace JSON (Gagal &amp; Terkirim)</button>
+              <button class="ss-tab-btn tab-btn" role="tab" aria-selected="false" data-ss-tab="logs" id="ss-tab-logs-btn" type="button">Live Log Pengiriman (0)</button>
+            </div>
+
+            <div id="ss-panel-summary" class="ss-panel card table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Resource FHIR (Tahap 1)</th>
+                    <th>Resource FHIR (Tahap 1 &amp; 2)</th>
                     <th>Tabel Mapping Khanza</th>
                     <th>Total</th>
                     <th>Terkirim</th>
@@ -516,6 +524,76 @@
                 </thead>
                 <tbody id="ss-tbody"></tbody>
               </table>
+            </div>
+
+            <div id="ss-panel-visits" class="ss-panel hidden">
+              <div class="filter-row">
+                <input type="search" id="ss-visit-search" class="grow" aria-label="Cari kunjungan Satu Sehat" placeholder="Cari No. Rawat, No. RM, pasien, poli, ID Encounter...">
+                <select id="ss-visit-status-filter" aria-label="Filter status Satu Sehat">
+                  <option value="ALL">Semua Status</option>
+                  <option value="Lengkap">Lengkap</option>
+                  <option value="Sebagian">Sebagian</option>
+                  <option value="Pending">Pending</option>
+                  <option value="Kendala Mapping/NIK">Kendala Mapping/NIK</option>
+                  <option value="Belum Bayar">Belum Bayar</option>
+                </select>
+                <button id="ss-visits-load-btn" class="btn" type="button">Refresh Detail</button>
+                <input type="text" id="ss-manual-nr" class="mono" aria-label="No. Rawat kirim manual" placeholder="2026/12/10/000001">
+                <button id="ss-manual-send-nr-btn" class="btn btn-primary" type="button">Kirim 1 No. Rawat</button>
+              </div>
+              <div class="card table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>No. Rawat</th>
+                      <th>Tgl / Jam</th>
+                      <th>Pasien (RM)</th>
+                      <th>Poliklinik</th>
+                      <th>Encounter UUID</th>
+                      <th>Diag</th>
+                      <th>TTV</th>
+                      <th>Proc</th>
+                      <th>Resep</th>
+                      <th>Status</th>
+                      <th>Catatan</th>
+                      <th>Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ss-visits-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="ss-panel-traces" class="ss-panel hidden">
+              <div class="filter-row">
+                <label class="inline-check"><input type="checkbox" id="ss-trace-errors-only"> Hanya Kegagalan</label>
+                <input type="search" id="ss-trace-search" class="grow" aria-label="Cari trace JSON Satu Sehat" placeholder="Filter No. Rawat, resource, endpoint, error Kemenkes...">
+                <button id="ss-traces-load-btn" class="btn" type="button">Refresh Trace</button>
+              </div>
+              <div class="card table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Waktu</th>
+                      <th>No. Rawat</th>
+                      <th>Resource</th>
+                      <th>Endpoint</th>
+                      <th>HTTP</th>
+                      <th>Pesan</th>
+                      <th>Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ss-traces-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="ss-panel-logs" class="ss-panel card console-shell hidden">
+              <div class="filter-row console-bar">
+                <input type="search" id="ss-log-search" class="grow" aria-label="Filter log Satu Sehat" placeholder="Filter log Satu Sehat (No. Rawat, resource, pesan)...">
+                <span id="ss-log-count" class="hint mono">0 log</span>
+              </div>
+              <div id="ss-log-viewer" class="log-viewer" role="log" aria-live="polite"></div>
             </div>
           </section>
         </div>
@@ -657,6 +735,23 @@
       <div class="modal-footer">
         <div class="spacer"></div>
         <button id="ap-ref-close-btn" class="btn" type="button">Tutup</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="ss-json-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ss-json-title">
+    <div class="modal-dialog card">
+      <div class="modal-header">
+        <h3 id="ss-json-title">Trace Payload JSON Satu Sehat</h3>
+        <button id="ss-json-close-top" class="btn btn-sm" type="button" aria-label="Tutup">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="ss-json-summary" class="hint"></p>
+        <div id="ss-json-body"></div>
+      </div>
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button id="ss-json-close-btn" class="btn" type="button">Tutup</button>
       </div>
     </div>
   </div>

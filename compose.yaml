@@ -13,6 +13,7 @@ services:
       MJKN_CONFIG_PATH: "/app/config.json"
     volumes:
       - ./config.json:/app/config.json:ro
+      - ./data:/app/data
     networks:
       - simrs_net
 

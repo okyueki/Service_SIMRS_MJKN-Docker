@@ -29,7 +29,7 @@
     "availability_mode": "khanza_service"
   },
   "satusehat": {
-    "enabled": false,
+    "enabled": true,
     "auth_url": "https://api-satusehat-stg.dto.kemkes.go.id/oauth2/v1",
     "fhir_url": "https://api-satusehat-stg.dto.kemkes.go.id/fhir-r4/v1",
     "organization_id": "",
@@ -39,6 +39,11 @@
     "verify_ssl": true,
     "fast_interval_minutes": 4,
     "batch_interval_minutes": 240,
+    "run_on_startup": true,
+    "sync_medication_master": false,
+    "require_paid_for_encounter": false,
+    "state_db_path": "",
+    "allergy_mapping_path": "",
     "max_workers": 4
   },
   "sync": {

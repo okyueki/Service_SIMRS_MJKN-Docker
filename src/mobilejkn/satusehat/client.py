@@ -1,8 +1,9 @@
-"""Thread-safe HTTP client with OAuth2 token cache, pooling, and lookup cache for Satu Sehat FHIR R4."""
+"""Thread-safe HTTP client with OAuth2 token cache, per-thread pooling, and NIK cache."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 import json
 import threading
@@ -52,7 +53,7 @@ def _extract_fhir_error(raw: dict[str, Any], status_code: int, fallback_text: st
     return f"HTTP {status_code}: {snippet}" if snippet else f"HTTP {status_code}"
 
 
-def _build_pooled_session(pool_size: int = 16) -> requests.Session:
+def _build_pooled_session(pool_size: int = 8) -> requests.Session:
     session = requests.Session()
     adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
     session.mount("https://", adapter)
@@ -65,6 +66,7 @@ class SatuSehatClient:
 
     _NIK_SYSTEM = "https://fhir.kemkes.go.id/id/nik"
     _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+    _NEGATIVE_CACHE_TTL_SECONDS = 300.0
 
     def __init__(
         self,
@@ -75,9 +77,10 @@ class SatuSehatClient:
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._config = config
-        self._session = session if session is not None else _build_pooled_session(
-            max(8, int(config.max_workers) * 2)
-        )
+        self._injected_session = session
+        self._thread_local = threading.local()
+        self._owned_sessions: list[requests.Session] = []
+        self._sessions_lock = threading.Lock()
         self._monotonic = monotonic_fn
         self._sleep = sleep_fn
 
@@ -87,21 +90,44 @@ class SatuSehatClient:
 
         self._cache_lock = threading.Lock()
         self._nik_cache: dict[tuple[str, str], str] = {}
+        self._nik_miss_until: dict[tuple[str, str], float] = {}
+        self._inflight_nik: dict[tuple[str, str], threading.Event] = {}
         self._nik_cache_max = 4096
 
-    def close(self) -> None:
-        """Close the underlying HTTP session if supported."""
-        close_fn = getattr(self._session, "close", None)
-        if callable(close_fn):
-            close_fn()
+    def has_credentials(self) -> bool:
+        """Return True when auth, FHIR URL, client_id, and client_secret are configured."""
+        return bool(
+            self._config.auth_url.strip()
+            and self._config.fhir_url.strip()
+            and self._config.client_id.strip()
+            and self._config.client_secret.strip()
+        )
 
-    def clear_caches(self) -> None:
-        """Clear cached OAuth2 token and NIK-to-FHIR ID lookups."""
-        with self._token_lock:
-            self._access_token = ""
-            self._token_expires_at = 0.0
-        with self._cache_lock:
-            self._nik_cache.clear()
+    def _get_session(self) -> requests.Session:
+        if self._injected_session is not None:
+            return self._injected_session
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = _build_pooled_session(max(4, int(self._config.max_workers)))
+            self._thread_local.session = sess
+            with self._sessions_lock:
+                self._owned_sessions.append(sess)
+        return sess
+
+    def close(self) -> None:
+        """Close all underlying HTTP sessions cleanly."""
+        if self._injected_session is not None:
+            close_fn = getattr(self._injected_session, "close", None)
+            if callable(close_fn):
+                with suppress(Exception):
+                    close_fn()
+            return
+        with self._sessions_lock:
+            sessions = list(self._owned_sessions)
+            self._owned_sessions.clear()
+        for sess in sessions:
+            with suppress(Exception):
+                sess.close()
 
     def get_access_token(self, *, force_refresh: bool = False) -> str:
         """Return a valid Bearer token, refreshing only when missing or near expiry."""
@@ -117,7 +143,7 @@ class SatuSehatClient:
                 raise ValueError("URL Auth, Client ID, dan Client Secret Satu Sehat wajib diisi.")
 
             url = f"{auth_base}/accesstoken?grant_type=client_credentials"
-            resp = self._session.post(
+            resp = self._get_session().post(
                 url,
                 data={"client_id": client_id, "client_secret": client_secret},
                 headers={
@@ -146,7 +172,6 @@ class SatuSehatClient:
             except (TypeError, ValueError):
                 expires_in = 3600
 
-            # Refresh 60 seconds early so concurrent workers never use an expiring token.
             ttl = max(30, expires_in - 60) if expires_in > 90 else max(10, expires_in // 2)
             self._access_token = token
             self._token_expires_at = self._monotonic() + ttl
@@ -174,7 +199,6 @@ class SatuSehatClient:
         upper_method = method.upper()
         raw_body = json.dumps(payload, separators=(",", ":")) if payload is not None else None
 
-        last_response: SatuSehatResponse | None = None
         token_retried = False
         attempt = 0
         max_retries = 2
@@ -188,7 +212,7 @@ class SatuSehatClient:
             if raw_body is not None:
                 headers["Content-Type"] = "application/json"
 
-            resp = self._session.request(
+            resp = self._get_session().request(
                 method=upper_method,
                 url=url,
                 params=params,
@@ -223,48 +247,79 @@ class SatuSehatClient:
             ok = 200 <= resp.status_code < 300
             resource_id = str(parsed_dict.get("id") or "").strip() if ok else ""
             message = "OK" if ok else _extract_fhir_error(parsed_dict, resp.status_code, text)
-            last_response = SatuSehatResponse(
+            return SatuSehatResponse(
                 status_code=resp.status_code,
                 ok=ok,
                 resource_id=resource_id,
                 message=message,
                 raw=parsed_dict,
             )
-            return last_response
 
     def _lookup_fhir_id_by_nik(self, resource_type: str, nik: str) -> str:
         clean_nik = nik.strip()
         if not clean_nik:
             return ""
         cache_key = (resource_type, clean_nik)
-        with self._cache_lock:
-            cached = self._nik_cache.get(cache_key)
-        if cached is not None:
-            return cached
 
-        resp = self.request_fhir(
-            "GET",
-            f"/{resource_type}",
-            params={"identifier": f"{self._NIK_SYSTEM}|{clean_nik}"},
-        )
-        fhir_id = ""
-        if resp.ok:
-            entries = resp.raw.get("entry")
-            if isinstance(entries, list) and entries:
-                for entry in entries:
-                    if isinstance(entry, dict):
-                        res = entry.get("resource")
-                        if isinstance(res, dict) and res.get("id"):
-                            fhir_id = str(res["id"]).strip()
-                            break
-
-        if fhir_id:
+        while True:
+            now = self._monotonic()
             with self._cache_lock:
-                # Simple bounded eviction to avoid unbounded growth in long-running containers.
-                if len(self._nik_cache) >= self._nik_cache_max:
-                    self._nik_cache.clear()
-                self._nik_cache[cache_key] = fhir_id
-        return fhir_id
+                cached = self._nik_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                miss_until = self._nik_miss_until.get(cache_key)
+                if miss_until is not None:
+                    if now < miss_until:
+                        return ""
+                    del self._nik_miss_until[cache_key]
+                waiter = self._inflight_nik.get(cache_key)
+                if waiter is None:
+                    # Singleflight: only one thread queries Kemenkes for a given (type, nik).
+                    waiter = threading.Event()
+                    self._inflight_nik[cache_key] = waiter
+                    is_leader = True
+                else:
+                    is_leader = False
+
+            if not is_leader:
+                waiter.wait(timeout=max(1.0, float(self._config.timeout_seconds) + 2.0))
+                continue
+
+            fhir_id = ""
+            lookup_ok = False
+            try:
+                resp = self.request_fhir(
+                    "GET",
+                    f"/{resource_type}",
+                    params={"identifier": f"{self._NIK_SYSTEM}|{clean_nik}"},
+                )
+                lookup_ok = resp.ok
+                if resp.ok:
+                    entries = resp.raw.get("entry")
+                    if isinstance(entries, list):
+                        for entry in entries:
+                            if isinstance(entry, dict):
+                                res = entry.get("resource")
+                                if isinstance(res, dict) and res.get("id"):
+                                    fhir_id = str(res["id"]).strip()
+                                    break
+            finally:
+                with self._cache_lock:
+                    if fhir_id:
+                        if len(self._nik_cache) >= self._nik_cache_max:
+                            self._nik_cache.clear()
+                        self._nik_cache[cache_key] = fhir_id
+                        self._nik_miss_until.pop(cache_key, None)
+                    elif lookup_ok:
+                        # Cache negative lookup briefly so missing NIKs don't cause 15+ repeat GETs.
+                        if len(self._nik_miss_until) >= self._nik_cache_max:
+                            self._nik_miss_until.clear()
+                        self._nik_miss_until[cache_key] = (
+                            self._monotonic() + self._NEGATIVE_CACHE_TTL_SECONDS
+                        )
+                    self._inflight_nik.pop(cache_key, None)
+                    waiter.set()
+            return fhir_id
 
     def lookup_patient_id(self, nik: str) -> str:
         """Resolve Patient IHS/FHIR ID from NIK via ``GET /Patient?identifier=...``."""

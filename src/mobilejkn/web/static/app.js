@@ -6,12 +6,18 @@
     lastLogSeq: 0,
     paused: false,
     isSyncing: false,
+    isSatuSehatSyncing: false,
+    activePage: "monitor",
+    activeSsTab: "summary",
     activeTab: "checkin",
     queues: { checkin: [], cancel: [], onsite: [] },
     selectedRow: null,
     inspectedNoRawat: "",
     manualPlan: null,
     bpjsTasks: [],
+    ssVisits: [],
+    ssTraces: [],
+    ssTracesLoadedOnce: false,
   };
 
   const esc = (v) =>
@@ -103,20 +109,23 @@
   bindTabButtons(".nav-btn", (btn) => {
     document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
     const key = btn.dataset.page;
+    state.activePage = key;
     document.getElementById(`page-${key}`).classList.add("active");
     const labelSpan = btn.querySelector("span:last-child");
     document.getElementById("page-title").textContent = (labelSpan ? labelSpan.textContent : btn.textContent).trim();
     setDrawerOpen(false);
     const scroller = document.getElementById("main-content");
     if (scroller) scroller.scrollTop = 0;
+    if (key === "monitor") renderLogs();
     if (key === "data" && !state.queuesLoadedOnce) {
       loadQueues();
     }
     if (key === "aplicares" && !state.aplicaresLoadedOnce) {
       loadAplicaresRooms();
     }
-    if (key === "satusehat" && !state.satusehatLoadedOnce) {
-      loadSatuSehatSummary();
+    if (key === "satusehat") {
+      if (!state.satusehatLoadedOnce) loadSatuSehatSummary();
+      if (state.activeSsTab === "logs") renderSatuSehatLogs();
     }
     if (key === "diagnostics") {
       loadPublicConfig();
@@ -188,26 +197,31 @@
     return true;
   }
 
-  function renderLogs() {
+  function appendLogDom(container, entries) {
     const frag = document.createDocumentFragment();
-    let shown = 0;
-    for (const entry of state.logs) {
-      if (!matchesLog(entry)) continue;
-      shown++;
+    for (const entry of entries) {
       const div = document.createElement("div");
       const lvl = normLevel(entry.level).toLowerCase();
       div.className = `log-line ${lvl}`;
       div.textContent = formatLogLine(entry);
       frag.appendChild(div);
     }
-    logViewer.replaceChildren(frag);
-    logCountLabel.textContent =
-      shown === state.logs.length
-        ? `${state.logs.length} log`
-        : `${shown} dari ${state.logs.length} log`;
-    if (autoScrollChk.checked) {
-      logViewer.scrollTop = logViewer.scrollHeight;
+    container.replaceChildren(frag);
+  }
+
+  function renderLogs() {
+    if (state.activePage === "monitor") {
+      const filtered = state.logs.filter(matchesLog);
+      appendLogDom(logViewer, filtered);
+      logCountLabel.textContent =
+        filtered.length === state.logs.length
+          ? `${state.logs.length} log`
+          : `${filtered.length} dari ${state.logs.length} log`;
+      if (autoScrollChk.checked) {
+        logViewer.scrollTop = logViewer.scrollHeight;
+      }
     }
+    renderSatuSehatLogs();
   }
 
   levelSelect.addEventListener("change", () => {
@@ -247,8 +261,34 @@
 
   function applySnapshot(snap) {
     if (!snap) return;
+    const prevSsSyncing = state.isSatuSehatSyncing;
     state.paused = Boolean(snap.paused);
     state.isSyncing = Boolean(snap.is_syncing);
+    state.isSatuSehatSyncing = Boolean(snap.is_satusehat_syncing);
+
+    const ssFastBtn = document.getElementById("ss-fast-btn");
+    const ssFullBtn = document.getElementById("ss-sync-btn");
+    if (ssFastBtn) ssFastBtn.disabled = state.isSatuSehatSyncing;
+    if (ssFullBtn) ssFullBtn.disabled = state.isSatuSehatSyncing;
+
+    const ssWorkerPill = document.getElementById("ss-worker-pill");
+    if (ssWorkerPill) {
+      if (state.isSatuSehatSyncing) {
+        ssWorkerPill.textContent = "Sedang Mengirim...";
+        ssWorkerPill.className = "pill pill-warn mono";
+      } else if (snap.satusehat_active) {
+        ssWorkerPill.textContent = `Batch: ${fmtCountdown(snap.satusehat_countdown_seconds)}`;
+        ssWorkerPill.className = "pill pill-ok mono";
+      } else {
+        ssWorkerPill.textContent = "Batch: Nonaktif";
+        ssWorkerPill.className = "pill pill-neutral mono";
+      }
+    }
+    if (prevSsSyncing && !state.isSatuSehatSyncing && state.satusehatLoadedOnce) {
+      loadSatuSehatSummary();
+      if (state.ssVisitsLoadedOnce) loadSatuSehatVisits();
+      if (state.ssTracesLoadedOnce) loadSatuSehatTraces();
+    }
 
     const envPill = document.getElementById("pill-env");
     envPill.textContent = snap.environment || "DEV";
@@ -843,7 +883,7 @@
           ["Organization ID", cfg.satusehat.has_organization_id ? "Tersedia (tersembunyi)" : "Kosong"],
           ["Client ID", cfg.satusehat.has_client_id ? "Tersedia (tersembunyi)" : "Kosong"],
           ["Client Secret", cfg.satusehat.has_client_secret ? "Tersedia (tersembunyi)" : "Kosong"],
-          ["Fast / Batch", `${cfg.satusehat.fast_interval_minutes} mnt / ${cfg.satusehat.batch_interval_minutes} mnt`],
+          ["Fast / Batch", `${cfg.satusehat.fast_interval_minutes} mnt / ${cfg.satusehat.batch_interval_minutes} mnt (Startup: ${cfg.satusehat.run_on_startup ? "Ya" : "Tidak"})`],
           ["Worker Pool", `${cfg.satusehat.max_workers} thread`],
           ["Verify SSL", cfg.satusehat.verify_ssl ? "Ya" : "Tidak"],
         ]);
@@ -1336,6 +1376,287 @@
   });
 
   // Kemenkes Satu Sehat (Stage 1)
+  function renderSatuSehatLogs() {
+    const viewer = document.getElementById("ss-log-viewer");
+    const countEl = document.getElementById("ss-log-count");
+    const tabBtn = document.getElementById("ss-tab-logs-btn");
+    const searchEl = document.getElementById("ss-log-search");
+    if (!viewer) return;
+    const ssLogs = state.logs.filter((e) => String(e.category || "").toLowerCase() === "satusehat");
+    if (tabBtn) tabBtn.textContent = `Live Log Pengiriman (${ssLogs.length})`;
+    if (state.activePage !== "satusehat" || state.activeSsTab !== "logs") return;
+    const q = searchEl ? searchEl.value.trim().toLowerCase() : "";
+    const shown = q ? ssLogs.filter((e) => formatLogLine(e).toLowerCase().includes(q)) : ssLogs;
+    appendLogDom(viewer, shown);
+    if (countEl) countEl.textContent = `${shown.length} log`;
+    viewer.scrollTop = viewer.scrollHeight;
+  }
+
+  function renderSatuSehatVisits() {
+    const tbody = document.getElementById("ss-visits-tbody");
+    if (!tbody) return;
+    const q = (document.getElementById("ss-visit-search")?.value || "").trim().toLowerCase();
+    const stFilter = document.getElementById("ss-visit-status-filter")?.value || "ALL";
+    const rows = state.ssVisits.filter((r) => {
+      if (stFilter !== "ALL" && r.status_kirim !== stFilter) return false;
+      if (q) {
+        const hay = [r.no_rawat, r.no_rkm_medis, r.nm_pasien, r.nm_poli, r.id_encounter, r.encounter_status, r.catatan]
+          .filter(Boolean).join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    tbody.innerHTML = rows.map((r) => {
+      const cls = r.status_kirim === "Lengkap"
+        ? "badge badge-ok"
+        : r.status_kirim === "Sebagian" || r.status_kirim === "Pending"
+          ? "badge badge-warn"
+          : r.status_kirim === "Kendala Mapping/NIK"
+            ? "badge badge-err"
+            : "badge badge-muted";
+      const encStatusBadge = r.id_encounter
+        ? (r.encounter_status === "finished"
+            ? `<div class="hint"><span class="badge badge-ok">finished</span></div>`
+            : `<div class="hint"><span class="badge badge-warn">arrived</span></div>`)
+        : "";
+      return `<tr>
+        <td class="mono">${esc(r.no_rawat)}</td>
+        <td class="mono">${esc(r.tgl_registrasi)} ${esc(r.jam_reg)}</td>
+        <td>${esc(r.nm_pasien)} <span class="hint mono">(${esc(r.no_rkm_medis)})</span></td>
+        <td>${esc(r.nm_poli)}</td>
+        <td class="mono">${esc(r.id_encounter || "-")}${encStatusBadge}</td>
+        <td class="mono">${esc(r.diag)}</td>
+        <td class="mono">${esc(r.ttv)}</td>
+        <td class="mono">${esc(r.proc)}</td>
+        <td class="mono">${esc(r.resep)}</td>
+        <td><span class="${cls}">${esc(r.status_kirim)}</span></td>
+        <td>${esc(r.catatan)}</td>
+        <td>
+          <div class="action-group">
+            <button type="button" class="btn btn-sm ss-send-one-btn" data-nr="${esc(r.no_rawat)}">Kirim</button>
+            <button type="button" class="btn btn-sm ss-view-trace-btn" data-nr="${esc(r.no_rawat)}">JSON</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join("");
+    refreshScrollTriggers();
+  }
+
+  const fmtJson = (val) => {
+    if (val === null || val === undefined) return "null";
+    if (typeof val === "string") return val;
+    try {
+      return JSON.stringify(val, null, 2);
+    } catch (_err) {
+      return String(val);
+    }
+  };
+
+  const ssJsonModal = document.getElementById("ss-json-modal");
+  const closeSsJsonModal = () => ssJsonModal?.classList.add("hidden");
+  document.getElementById("ss-json-close-top")?.addEventListener("click", closeSsJsonModal);
+  document.getElementById("ss-json-close-btn")?.addEventListener("click", closeSsJsonModal);
+  ssJsonModal?.addEventListener("click", (ev) => {
+    if (ev.target === ssJsonModal) closeSsJsonModal();
+  });
+
+  function openSatuSehatJsonModal(title, summaryText, traces) {
+    const titleEl = document.getElementById("ss-json-title");
+    const summaryEl = document.getElementById("ss-json-summary");
+    const bodyEl = document.getElementById("ss-json-body");
+    if (!ssJsonModal || !bodyEl) return;
+    if (titleEl) titleEl.textContent = title || "Trace Payload JSON Satu Sehat";
+    if (summaryEl) summaryEl.textContent = summaryText || "";
+    if (!traces || traces.length === 0) {
+      bodyEl.innerHTML = `<div class="card banner">Belum ada trace request/response JSON untuk kunjungan ini pada sesi saat ini. Coba klik "Kirim" untuk mengirim ulang dan merekam payload JSON.</div>`;
+    } else {
+      bodyEl.innerHTML = traces.map((t) => {
+        const stCls = t.ok ? "badge badge-ok" : "badge badge-err";
+        const stText = t.ok ? `HTTP ${t.status_code || 200} OK` : `GAGAL HTTP ${t.status_code ?? "-"}`;
+        return `<div class="card" style="padding:12px;margin-bottom:10px;">
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;">
+            <span class="${stCls}">${esc(stText)}</span>
+            <strong>${esc(t.resource || "-")}</strong>
+            <span class="mono hint">${esc(t.method || "POST")} ${esc(t.path || "")}</span>
+            <span class="mono hint">No. Rawat: ${esc(t.no_rawat || "-")}</span>
+            <span class="mono hint">${esc(t.timestamp || "")}</span>
+          </div>
+          ${t.message ? `<div class="hint" style="margin-bottom:8px;">${esc(t.message)}</div>` : ""}
+          <div class="hint" style="margin-bottom:4px;">Request JSON</div>
+          <pre class="diag-box" style="margin-bottom:8px;">${esc(fmtJson(t.request_json))}</pre>
+          <div class="hint" style="margin-bottom:4px;">Response JSON</div>
+          <pre class="diag-box">${esc(fmtJson(t.response_json))}</pre>
+        </div>`;
+      }).join("");
+    }
+    ssJsonModal.classList.remove("hidden");
+  }
+
+  function renderSatuSehatTraces() {
+    const tbody = document.getElementById("ss-traces-tbody");
+    if (!tbody) return;
+    const q = (document.getElementById("ss-trace-search")?.value || "").trim().toLowerCase();
+    const rows = state.ssTraces.filter((t) => {
+      if (!q) return true;
+      const hay = [t.no_rawat, t.resource, t.method, t.path, t.message, t.status_code]
+        .filter((v) => v !== null && v !== undefined)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+    tbody.innerHTML = rows.map((t) => {
+      const cls = t.ok ? "badge badge-ok" : "badge badge-err";
+      const label = t.ok ? `OK ${t.status_code || 200}` : `ERR ${t.status_code ?? "-"}`;
+      return `<tr>
+        <td class="mono">${esc((t.timestamp || "").slice(11, 19) || t.timestamp || "-")}</td>
+        <td class="mono">${esc(t.no_rawat || "-")}</td>
+        <td>${esc(t.resource || "-")}</td>
+        <td class="mono">${esc(t.method || "")} ${esc(t.path || "")}</td>
+        <td><span class="${cls}">${esc(label)}</span></td>
+        <td>${esc(t.message || "-")}</td>
+        <td><button type="button" class="btn btn-sm ss-trace-open-btn" data-seq="${esc(t.seq)}">Lihat JSON</button></td>
+      </tr>`;
+    }).join("");
+    refreshScrollTriggers();
+  }
+
+  async function loadSatuSehatTraces() {
+    const btn = document.getElementById("ss-traces-load-btn");
+    const errOnly = Boolean(document.getElementById("ss-trace-errors-only")?.checked);
+    if (btn) btn.disabled = true;
+    try {
+      const qs = `errors_only=${errOnly ? "true" : "false"}&limit=100`;
+      const res = await api(`/api/satusehat/traces?${qs}`);
+      state.ssTracesLoadedOnce = true;
+      state.ssTraces = res.items || [];
+      renderSatuSehatTraces();
+    } catch (_err) {
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function sendSingleSatuSehatVisit(noRawat, triggerBtn = null) {
+    const nr = (noRawat || "").trim();
+    if (!nr) return;
+    const banner = document.getElementById("ss-status-banner");
+    if (triggerBtn) triggerBtn.disabled = true;
+    if (banner) {
+      banner.className = "card banner";
+      banner.textContent = `Mengirim Satu Sehat manual untuk No. Rawat ${nr}...`;
+    }
+    try {
+      const res = await api("/api/satusehat/sync", {
+        method: "POST",
+        body: JSON.stringify({ mode: "full", no_rawat: nr, background: false }),
+      });
+      if (banner) {
+        banner.className = res.failed > 0 || !res.ok ? "card banner error" : "card banner ok";
+        banner.textContent = res.message || `Kirim manual ${nr}: ${res.succeeded ?? 0} berhasil, ${res.failed ?? 0} gagal.`;
+      }
+      openSatuSehatJsonModal(
+        `Hasil Kirim Manual: ${nr}`,
+        res.message || "",
+        res.traces || []
+      );
+      loadSatuSehatSummary();
+      if (state.ssVisitsLoadedOnce) loadSatuSehatVisits();
+      if (state.ssTracesLoadedOnce) loadSatuSehatTraces();
+    } catch (err) {
+      if (banner) {
+        banner.className = "card banner error";
+        banner.textContent = `Gagal kirim manual ${nr}: ${err.message}`;
+      }
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  async function loadSatuSehatVisits() {
+    const btn = document.getElementById("ss-visits-load-btn");
+    const t1 = ssTgl1 ? ssTgl1.value : t0;
+    const t2 = ssTgl2 ? ssTgl2.value : t0;
+    if (btn) btn.disabled = true;
+    try {
+      const qs = `tanggal1=${encodeURIComponent(t1)}&tanggal2=${encodeURIComponent(t2)}&limit=150`;
+      const res = await api(`/api/satusehat/visits?${qs}`);
+      state.ssVisitsLoadedOnce = true;
+      state.ssVisits = res.items || [];
+      renderSatuSehatVisits();
+    } catch (_err) {
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function selectSatuSehatTab(tabName) {
+    state.activeSsTab = tabName;
+    document.querySelectorAll(".ss-tab-btn").forEach((b) => {
+      const isMatch = b.dataset.ssTab === tabName;
+      b.classList.toggle("active", isMatch);
+      b.setAttribute("aria-selected", String(isMatch));
+    });
+    document.querySelectorAll(".ss-panel").forEach((p) => p.classList.add("hidden"));
+    const target = document.getElementById(`ss-panel-${tabName}`);
+    if (target) target.classList.remove("hidden");
+    if (tabName === "visits" && !state.ssVisitsLoadedOnce) loadSatuSehatVisits();
+    if (tabName === "traces") loadSatuSehatTraces();
+    if (tabName === "logs") renderSatuSehatLogs();
+    refreshScrollTriggers();
+  }
+
+  bindTabButtons(".ss-tab-btn", (btn) => selectSatuSehatTab(btn.dataset.ssTab));
+  document.getElementById("ss-visit-search")?.addEventListener("input", renderSatuSehatVisits);
+  document.getElementById("ss-visit-status-filter")?.addEventListener("change", renderSatuSehatVisits);
+  document.getElementById("ss-visits-load-btn")?.addEventListener("click", loadSatuSehatVisits);
+  document.getElementById("ss-log-search")?.addEventListener("input", renderSatuSehatLogs);
+  document.getElementById("ss-trace-search")?.addEventListener("input", renderSatuSehatTraces);
+  document.getElementById("ss-trace-errors-only")?.addEventListener("change", loadSatuSehatTraces);
+  document.getElementById("ss-traces-load-btn")?.addEventListener("click", loadSatuSehatTraces);
+  document.getElementById("ss-manual-send-nr-btn")?.addEventListener("click", (ev) => {
+    const input = document.getElementById("ss-manual-nr");
+    sendSingleSatuSehatVisit(input?.value || "", ev.currentTarget);
+  });
+  document.getElementById("ss-manual-nr")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      sendSingleSatuSehatVisit(ev.currentTarget.value, document.getElementById("ss-manual-send-nr-btn"));
+    }
+  });
+  document.getElementById("ss-visits-tbody")?.addEventListener("click", async (ev) => {
+    const sendBtn = ev.target.closest(".ss-send-one-btn");
+    if (sendBtn) {
+      await sendSingleSatuSehatVisit(sendBtn.dataset.nr || "", sendBtn);
+      return;
+    }
+    const viewBtn = ev.target.closest(".ss-view-trace-btn");
+    if (viewBtn) {
+      const nr = viewBtn.dataset.nr || "";
+      viewBtn.disabled = true;
+      try {
+        const res = await api(`/api/satusehat/traces?no_rawat=${encodeURIComponent(nr)}&limit=50`);
+        openSatuSehatJsonModal(`Trace JSON: ${nr}`, `${res.total || 0} trace tersimpan`, res.items || []);
+      } catch (err) {
+        openSatuSehatJsonModal(`Trace JSON: ${nr}`, `Gagal memuat trace: ${err.message}`, []);
+      } finally {
+        viewBtn.disabled = false;
+      }
+    }
+  });
+  document.getElementById("ss-traces-tbody")?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".ss-trace-open-btn");
+    if (!btn) return;
+    const seq = Number(btn.dataset.seq);
+    const trace = state.ssTraces.find((item) => item.seq === seq);
+    if (trace) {
+      openSatuSehatJsonModal(
+        `Trace ${trace.resource || "FHIR"}: ${trace.no_rawat || "-"}`,
+        trace.message || "",
+        [trace]
+      );
+    }
+  });
+
   async function loadSatuSehatSummary() {
     const btn = document.getElementById("ss-load-btn");
     const banner = document.getElementById("ss-status-banner");
@@ -1354,8 +1675,13 @@
       envPill.className = `pill ${res.environment === "PROD" ? "pill-ok" : "pill-neutral"} mono`;
 
       const enPill = document.getElementById("ss-enabled-pill");
-      enPill.textContent = res.enabled ? "Auto-Sync: Aktif" : "Auto-Sync: Nonaktif";
-      enPill.className = `pill ${res.enabled ? "pill-ok" : "pill-neutral"}`;
+      const autoActive = Boolean(res.enabled && res.has_organization_id && res.has_credentials);
+      enPill.textContent = autoActive
+        ? "Auto-Sync: Aktif"
+        : res.enabled
+          ? "Auto-Sync: Menunggu Kredensial"
+          : "Auto-Sync: Nonaktif (config)";
+      enPill.className = `pill ${autoActive ? "pill-ok" : "pill-neutral"}`;
 
       const items = res.items || [];
       const totals = res.totals || {};
@@ -1375,10 +1701,11 @@
         const badgeLabel = !it.table_ready
           ? "Tabel Belum Ada"
           : it.pending > 0
-            ? "Ada Pending"
+            ? (it.blocked > 0 ? `${it.ready} siap / ${it.blocked} tertahan` : "Ada Pending")
             : "Siap / Selesai";
+        const noteHtml = it.note ? `<div class="hint">${esc(it.note)}</div>` : "";
         return `<tr>
-          <td>${esc(it.resource)}</td>
+          <td>${esc(it.resource)}${noteHtml}</td>
           <td class="mono">${esc(it.table)}</td>
           <td class="mono">${esc(it.total)}</td>
           <td class="mono">${esc(it.sent)}</td>
@@ -1392,8 +1719,14 @@
         banner.textContent = "Ringkasan lokal dimuat, tetapi Organization ID / Client ID / Client Secret Satu Sehat belum lengkap.";
       } else {
         banner.className = "card banner ok";
-        banner.textContent = `Ringkasan Satu Sehat ${res.tanggal1}..${res.tanggal2}: ${totals.sent ?? 0} terkirim, ${totals.pending ?? 0} pending.`;
+        const modeTxt = res.require_paid_for_encounter
+          ? "Wajib Sudah Bayar"
+          : "Real-Time (arrived tanpa tunggu bayar; finished saat Sudah Bayar)";
+        banner.textContent = `Ringkasan Satu Sehat ${res.tanggal1}..${res.tanggal2}: ${totals.sent ?? 0} terkirim, ${totals.pending ?? 0} pending. [${modeTxt}]`;
       }
+      renderSatuSehatLogs();
+      if (state.ssVisitsLoadedOnce) loadSatuSehatVisits();
+      if (state.ssTracesLoadedOnce) loadSatuSehatTraces();
       refreshScrollTriggers();
     } catch (err) {
       banner.className = "card banner error";
@@ -1410,7 +1743,7 @@
     fastBtn.disabled = true;
     fullBtn.disabled = true;
     banner.className = "card banner";
-    banner.textContent = `Menjalankan sinkronisasi Satu Sehat (${mode})...`;
+    banner.textContent = `Memulai pengiriman Satu Sehat (${mode}) di background — pantau Live Log di bawah...`;
     try {
       const res = await api("/api/satusehat/sync", {
         method: "POST",
@@ -1418,15 +1751,15 @@
           mode,
           tanggal1: ssTgl1 ? ssTgl1.value : null,
           tanggal2: ssTgl2 ? ssTgl2.value : null,
+          background: true,
         }),
       });
       banner.className = res.ok ? "card banner ok" : "card banner error";
-      banner.textContent = res.message || "Sinkronisasi Satu Sehat selesai.";
-      await loadSatuSehatSummary();
+      banner.textContent = res.message || "Sinkronisasi Satu Sehat dimulai.";
+      selectSatuSehatTab("logs");
     } catch (err) {
       banner.className = "card banner error";
       banner.textContent = `Gagal sync Satu Sehat: ${err.message}`;
-    } finally {
       fastBtn.disabled = false;
       fullBtn.disabled = false;
     }
